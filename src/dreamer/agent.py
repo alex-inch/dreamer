@@ -9,7 +9,6 @@ import numpy as np
 import optax
 from flax import nnx
 from gymnasium import Env
-from gymnasium.spaces import Box
 from gymnasium.vector import VectorEnv
 from jaxtyping import Array, Bool, Float, UInt8
 from numpy.typing import ArrayLike
@@ -199,9 +198,9 @@ class Dreamer:
         observation_shape: int | tuple[int, ...],
         action_dim: int,
         *,
+        config: DreamerConfig,
         action_low: ArrayLike = -1.0,
         action_high: ArrayLike = 1.0,
-        config: DreamerConfig | None = None,
         seed: int = 0,
         replay_capacity: int = 100_000,
         batch_size: int = 16,
@@ -212,26 +211,18 @@ class Dreamer:
         actor_lr: float = 4e-5,
         critic_lr: float = 1e-4,
     ) -> None:
-        cfg = config or DreamerConfig(
-            observation_type="state",
-            wm_hidden_dim=256,
-            num_latent_dists=16,
-            num_latent_classes=16,
-            agent_hidden_dim=256,
-        )
-
         # Resolve observation dimensions and action bounds into the model config
         self.observation_shape: tuple[int, ...] = (
             (observation_shape,)
             if isinstance(observation_shape, int)
             else observation_shape
         )
-        if cfg.observation_type == "state":
-            cfg = replace(cfg, state_dim=self.observation_shape[0])
+        if config.observation_type == "state":
+            cfg = replace(config, state_dim=self.observation_shape[0])
         else:
             height, width, channels = cast(tuple[int, int, int], self.observation_shape)
             cfg = replace(
-                cfg, img_height=height, img_width=width, img_channels=channels
+                config, img_height=height, img_width=width, img_channels=channels
             )
 
         lower_bounds = np.broadcast_to(action_low, (action_dim,)).tolist()
@@ -270,7 +261,7 @@ class Dreamer:
         cls,
         env: Env | VectorEnv,
         *,
-        config: DreamerConfig | None = None,
+        config: DreamerConfig,
         seed: int = 0,
         replay_capacity: int = 100_000,
         batch_size: int = 16,
@@ -282,15 +273,13 @@ class Dreamer:
         critic_lr: float = 1e-4,
     ) -> Self:
         """Create an agent using the observation shape and action bounds of a Gym env."""
-        obs_space = cast(
-            Box, getattr(env, "single_observation_space", env.observation_space)
-        )
-        act_space = cast(Box, getattr(env, "single_action_space", env.action_space))
+        obs_space = getattr(env, "single_observation_space", env.observation_space)
+        act_space = getattr(env, "single_action_space", env.action_space)
         return cls(
-            obs_space.shape,
-            act_space.shape[0],
-            action_low=act_space.low,
-            action_high=act_space.high,
+            obs_space.shape,  # type: ignore
+            act_space.shape[0],  # type: ignore
+            action_low=act_space.low,  # type: ignore
+            action_high=act_space.high,  # type: ignore
             config=config,
             seed=seed,
             replay_capacity=replay_capacity,
