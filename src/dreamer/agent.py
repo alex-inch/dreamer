@@ -1,7 +1,7 @@
 """High-level Dreamer agent wrapping the world model, actor-critic, and replay buffer."""
 
 from dataclasses import replace
-from typing import Self, SupportsFloat, Unpack, cast
+from typing import Self, SupportsFloat, cast
 
 import jax
 import jax.numpy as jnp
@@ -35,19 +35,6 @@ class _PolicyContext(TypedDict, closed=True):
     prev_reward: Float[np.ndarray, " B"]
     prev_cont: Float[np.ndarray, " B"]
     is_first: Bool[np.ndarray, " B"]
-
-
-class _DreamerOptions(TypedDict, total=False, closed=True):
-    config: DreamerConfig | None
-    seed: int
-    replay_capacity: int
-    batch_size: int
-    sequence_length: int
-    imagination_horizon: int
-    learning_starts: int
-    wm_lr: float
-    actor_lr: float
-    critic_lr: float
 
 
 class _Learner(nnx.Module):
@@ -279,7 +266,21 @@ class Dreamer:
         self._next_is_first: Bool[np.ndarray, " B"]
 
     @classmethod
-    def from_env(cls, env: Env | VectorEnv, **kwargs: Unpack[_DreamerOptions]) -> Self:
+    def from_env(
+        cls,
+        env: Env | VectorEnv,
+        *,
+        config: DreamerConfig | None = None,
+        seed: int = 0,
+        replay_capacity: int = 100_000,
+        batch_size: int = 16,
+        sequence_length: int = 32,
+        imagination_horizon: int = 15,
+        learning_starts: int = 1_000,
+        wm_lr: float = 1e-4,
+        actor_lr: float = 4e-5,
+        critic_lr: float = 1e-4,
+    ) -> Self:
         """Create an agent using the observation shape and action bounds of a Gym env."""
         obs_space = cast(
             Box, getattr(env, "single_observation_space", env.observation_space)
@@ -290,7 +291,16 @@ class Dreamer:
             act_space.shape[0],
             action_low=act_space.low,
             action_high=act_space.high,
-            **kwargs,
+            config=config,
+            seed=seed,
+            replay_capacity=replay_capacity,
+            batch_size=batch_size,
+            sequence_length=sequence_length,
+            imagination_horizon=imagination_horizon,
+            learning_starts=learning_starts,
+            wm_lr=wm_lr,
+            actor_lr=actor_lr,
+            critic_lr=critic_lr,
         )
 
     @property
