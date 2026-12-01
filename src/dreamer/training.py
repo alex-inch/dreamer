@@ -49,6 +49,7 @@ def actor_objective(
     return_scale_state: ReturnScaleState,
     horizon: int,
     key: Array,
+    start_cont: Float[Array, " B"] | None = None,
 ) -> tuple[
     Float[Array, ""],
     tuple[ActorLoss, CriticData, ReturnScaleState, Float[Array, ""]],
@@ -63,7 +64,10 @@ def actor_objective(
     )
     td_return = compute_td_lambda_returns(actor.cfg, rewards, conts, rollout.value)
     return_scale_state, return_scale = update_return_scale(
-        return_scale_state, td_return, actor.cfg.return_scale_decay
+        return_scale_state,
+        td_return,
+        actor.cfg.return_scale_decay,
+        valid_mask=start_cont,
     )
     losses, weights = actor.loss_from_returns(
         actor.cfg,
@@ -71,6 +75,7 @@ def actor_objective(
         conts,
         rollout.action_dist,
         return_scale=return_scale,
+        start_cont=start_cont,
     )
     # Split out the data for the critic to use in its loss function (targets stay unscaled).
     critic_data = (sg(rollout.state.joint_latent[:, :-1]), sg(td_return), weights)

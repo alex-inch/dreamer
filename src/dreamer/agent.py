@@ -1,7 +1,8 @@
 """High-level Dreamer agent wrapping the world model, actor-critic, and replay buffer."""
 
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import Self, SupportsFloat, cast
+from typing import Protocol, Self, SupportsFloat, cast
 
 import jax
 import jax.numpy as jnp
@@ -32,8 +33,36 @@ class _PolicyContext(TypedDict, closed=True):
     latent: Float[Array, "B Z"]
     prev_action: Float[np.ndarray, "B A"]
     prev_reward: Float[np.ndarray, " B"]
-    prev_cont: Float[np.ndarray, " B"]
     is_first: Bool[np.ndarray, " B"]
+
+
+class _MjlabSpace(Protocol):
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+
+
+class _MjlabDictSpace(Protocol):
+    @property
+    def spaces(self) -> Mapping[str, _MjlabSpace]: ...
+
+
+class _MjlabActionSpace(Protocol):
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+
+    @property
+    def low(self) -> float | tuple[float, ...]: ...
+
+    @property
+    def high(self) -> float | tuple[float, ...]: ...
+
+
+class _MjlabEnv(Protocol):
+    @property
+    def single_observation_space(self) -> _MjlabDictSpace: ...
+
+    @property
+    def single_action_space(self) -> _MjlabActionSpace: ...
 
 
 class _Learner(nnx.Module):
@@ -132,10 +161,11 @@ def _train_step(
     learner.wm_optimizer.update(learner.world_model, wm_grads)
 
     # Actor update via imagination rollouts.
-    # All transitions in a sequence come from one episode, and the final step
-    # can be terminal, so only the preceding states are used as starting points.
+    # Sequences can span episode boundaries, so terminal states (cont == 0)
+    # are masked out via start_cont rather than slicing off the final step.
     starts = replace(states, posterior=None)
-    starts = jax.tree.map(lambda x: x[:, :-1].reshape((-1,) + x.shape[2:]), starts)
+    starts = jax.tree.map(lambda x: x.reshape((-1,) + x.shape[2:]), starts)
+    start_cont = batch.cont.reshape(-1)
 
     (actor_loss, (_, critic_data, return_scale_state, return_scale)), actor_grads = (
         _actor_grad(
@@ -146,6 +176,7 @@ def _train_step(
             return_scale_state,
             learner.horizon,
             key,
+            start_cont,
         )
     )
     learner.actor_optimizer.update(learner.actor, actor_grads)
@@ -292,6 +323,74 @@ class Dreamer:
             critic_lr=critic_lr,
         )
 
+    @classmethod
+    def from_mjlab_env(
+        cls,
+        env: _MjlabEnv,
+        config: DreamerConfig,
+        *,
+        obs_key: str = "actor",
+        action_low: ArrayLike | None = None,
+        action_high: ArrayLike | None = None,
+        seed: int = 0,
+        replay_capacity: int = 100_000,
+        batch_size: int = 16,
+        sequence_length: int = 32,
+        imagination_horizon: int = 15,
+        learning_starts: int = 1_000,
+        wm_lr: float = 1e-4,
+        actor_lr: float = 4e-5,
+        critic_lr: float = 1e-4,
+    ) -> Self:
+        """Create an agent from an mjlab ``ManagerBasedRlEnv``.
+
+        Reads ``obs_key`` (default ``"actor"``) from ``env.single_observation_space.spaces``
+        and falls back to ``[-1, 1]`` action bounds when ``env.single_action_space`` is
+        unbounded.
+        """
+        spaces = env.single_observation_space.spaces
+        if obs_key not in spaces:
+            available = ", ".join(repr(k) for k in spaces)
+            raise KeyError(
+                f"Observation group {obs_key!r} not found in mjlab env; "
+                f"available groups: {available}"
+            )
+        obs_shape = spaces[obs_key].shape
+        if not obs_shape:
+            raise ValueError(
+                f"Observation group {obs_key!r} has empty shape; "
+                "ensure the observation group is concatenated into a flat tensor."
+            )
+
+        act_space = env.single_action_space
+        low: ArrayLike = (
+            action_low
+            if action_low is not None
+            else (act_space.low if np.all(np.isfinite(act_space.low)) else -1.0)
+        )
+        high: ArrayLike = (
+            action_high
+            if action_high is not None
+            else (act_space.high if np.all(np.isfinite(act_space.high)) else 1.0)
+        )
+
+        return cls(
+            obs_shape,
+            act_space.shape[0],
+            action_low=low,
+            action_high=high,
+            config=config,
+            seed=seed,
+            replay_capacity=replay_capacity,
+            batch_size=batch_size,
+            sequence_length=sequence_length,
+            imagination_horizon=imagination_horizon,
+            learning_starts=learning_starts,
+            wm_lr=wm_lr,
+            actor_lr=actor_lr,
+            critic_lr=critic_lr,
+        )
+
     @property
     def world_model(self) -> DreamerWM:
         return self._learner.world_model
@@ -364,8 +463,7 @@ class Dreamer:
             "hidden": self._carry[0],
             "latent": self._carry[1],
             "prev_action": self._prev_action.copy(),
-            "prev_reward": np.where(first, 0.0, self._prev_reward),
-            "prev_cont": np.ones(self._num_envs, dtype=np.float32),
+            "prev_reward": np.where(first, np.float32(0.0), self._prev_reward),
             "is_first": first,
         }
 
@@ -426,6 +524,8 @@ class Dreamer:
             reward=rewards,
             terminated=terminated,
             truncated=truncated,
+            post_hidden=self._carry[0],
+            post_latent=self._carry[1],
         )
 
         self._prev_action = actions.copy()

@@ -70,7 +70,9 @@ def test_agent_updates_all_models(
         obs += 0.1
     metrics = agent.train(num_updates=2)
     assert metrics["gradient_steps"] == 2
-    assert metrics["env_steps"] == metrics["replay_size"] == 6
+    assert metrics["env_steps"] == 6
+    # 6 pre-step observations + 2 episode-end observations (one terminated, one truncated)
+    assert metrics["replay_size"] == 8
     assert all(np.isfinite(value) for value in metrics.values())
     for old, model in zip(before, models, strict=True):
         assert any(
@@ -115,10 +117,64 @@ def test_uint8_images_stay_uint8_in_replay_and_train() -> None:
     for step in range(3):
         action = agent.predict(obs)
         next_obs = np.full((2, 64, 64, 3), 127 + step, dtype=np.uint8)
-        agent.observe(obs, action, next_obs, [1.0, 0.0], [False, False])
+        agent.observe(obs, action, next_obs, [1.0, 0.0], [step == 2, False])
         obs = next_obs
     assert agent.replay.data["obs"].dtype == np.uint8
-    assert agent.replay.data["next_obs"].dtype == np.uint8
+    assert "next_obs" not in agent.replay.data
     metrics = agent.train(num_updates=1)
     assert metrics["updates"] == 1
     assert all(np.isfinite(value) for value in metrics.values())
+
+
+def test_from_mjlab_env() -> None:
+    class _Space:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self.shape = shape
+
+    class _DictSpace:
+        def __init__(self, spaces: dict[str, _Space]) -> None:
+            self.spaces = spaces
+
+    class _ActionSpace:
+        def __init__(
+            self,
+            shape: tuple[int, ...],
+            low: float | tuple[float, ...] = -np.inf,
+            high: float | tuple[float, ...] = np.inf,
+        ) -> None:
+            self.shape = shape
+            self.low = low
+            self.high = high
+
+    class _FakeMjlabEnv:
+        def __init__(self, action_space: _ActionSpace) -> None:
+            self.single_observation_space = _DictSpace(
+                {"actor": _Space((42,)), "critic": _Space((64,))}
+            )
+            self.single_action_space = action_space
+
+    # Unbounded mjlab action space falls back to [-1, 1]
+    env = _FakeMjlabEnv(_ActionSpace((14,)))
+    agent = Dreamer.from_mjlab_env(env, config=small_config())
+    assert agent.observation_shape == (42,)
+    assert agent.config.action_dim == 14
+    assert agent.config.action_low == (-1.0,) * 14
+    assert agent.config.action_high == (1.0,) * 14
+
+    # Custom obs_key and explicit bounds
+    critic_agent = Dreamer.from_mjlab_env(
+        env, config=small_config(), obs_key="critic", action_low=-0.5, action_high=0.5
+    )
+    assert critic_agent.observation_shape == (64,)
+    assert critic_agent.config.action_low == (-0.5,) * 14
+    assert critic_agent.config.action_high == (0.5,) * 14
+
+    # Finite action space bounds are preserved
+    bounded_env = _FakeMjlabEnv(_ActionSpace((3,), low=(-2.0, -1.0, 0.0), high=(2.0, 1.0, 1.0)))
+    bounded_agent = Dreamer.from_mjlab_env(bounded_env, config=small_config())
+    assert bounded_agent.config.action_low == (-2.0, -1.0, 0.0)
+    assert bounded_agent.config.action_high == (2.0, 1.0, 1.0)
+
+    # Missing obs_key raises KeyError
+    with pytest.raises(KeyError, match="missing"):
+        Dreamer.from_mjlab_env(env, config=small_config(), obs_key="missing")

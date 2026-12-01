@@ -8,6 +8,7 @@ from dreamer.actor_critic import (
     Actor,
     Critic,
     ReturnScaleState,
+    compute_step_weights,
     compute_td_lambda_returns,
     update_return_scale,
 )
@@ -188,3 +189,61 @@ def test_td_lambda_scan_matches_reference_at_lambda_endpoints(lam):
     expected = reference_td_lambda(rewards, continues, values, cfg.discount, lam)
 
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_terminal_start_cont_masks_weights_gradients_and_return_scale():
+    continues = jnp.array([[1.0, 0.5, 1.0], [1.0, 1.0, 1.0]], dtype=jnp.float32)
+    start_cont = jnp.array([1.0, 0.0], dtype=jnp.float32)
+    weights = compute_step_weights(continues, discount=0.9, start_cont=start_cont)
+
+    np.testing.assert_allclose(weights[0], [1.0, 0.9, 0.9 * 0.9 * 0.5], rtol=1e-6)
+    np.testing.assert_array_equal(weights[1], 0.0)
+
+    # Outlier returns from masked-out terminal starts do not affect return_scale.
+    valid_returns = jnp.linspace(0.0, 10.0, 21, dtype=jnp.float32)[None, :]
+    terminal_outlier = jnp.full((1, 21), 1e6, dtype=jnp.float32)
+    combined = jnp.concatenate([valid_returns, terminal_outlier], axis=0)
+
+    _, unmasked_scale = update_return_scale(
+        ReturnScaleState.init(), valid_returns, decay=0.99
+    )
+    _, masked_scale = update_return_scale(
+        ReturnScaleState.init(), combined, decay=0.99, valid_mask=start_cont
+    )
+    np.testing.assert_allclose(masked_scale, unmasked_scale, rtol=1e-5)
+
+    # All-masked batch falls back cleanly without producing NaNs.
+    _, empty_scale = update_return_scale(
+        ReturnScaleState.init(),
+        combined,
+        decay=0.99,
+        valid_mask=jnp.zeros(2, dtype=jnp.float32),
+    )
+    assert np.isfinite(empty_scale)
+    np.testing.assert_allclose(empty_scale, 1.0)
+
+    # Terminal-start trajectories contribute zero gradient to actor and critic losses.
+    cfg = DreamerConfig(
+        wm_hidden_dim=4, num_latent_dists=2, num_latent_classes=2, agent_hidden_dim=8
+    )
+    actor = Actor(cfg, nnx.Rngs(0))
+    critic = Critic(cfg, nnx.Rngs(1))
+    features = jnp.ones((2, 3, 8), dtype=jnp.float32)
+    rewards = jnp.ones((2, 3), dtype=jnp.float32)
+    values = jnp.ones((2, 4), dtype=jnp.float32)
+    all_terminal = jnp.zeros(2, dtype=jnp.float32)
+
+    actor_grads = nnx.grad(
+        lambda a: Actor.loss_fn(
+            cfg, rewards, continues, values, a(features), start_cont=all_terminal
+        )[0].loss
+    )(actor)
+    for leaf in jax.tree.leaves(actor_grads):
+        np.testing.assert_array_equal(leaf, 0.0)
+
+    zero_weights = compute_step_weights(continues, discount=0.9, start_cont=all_terminal)
+    critic_grads = nnx.grad(
+        lambda c: Critic.loss_fn(c(features), rewards, zero_weights)
+    )(critic)
+    for leaf in jax.tree.leaves(critic_grads):
+        np.testing.assert_array_equal(leaf, 0.0)

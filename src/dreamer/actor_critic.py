@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 from einops import pack, rearrange
 from flax import nnx
-from jaxtyping import Array, Float, Int
+from jaxtyping import Array, Bool, Float, Int
 
 from dreamer.truncated_normal import TruncatedNormal
 
@@ -31,10 +31,22 @@ def update_return_scale(
     state: ReturnScaleState,
     returns: Float[Array, "Batch Time"],
     decay: float,
+    valid_mask: Bool[Array, " Batch"] | Float[Array, " Batch"] | None = None,
 ) -> tuple[ReturnScaleState, Float[Array, ""]]:
     """Update the EMA of the 5th/95th return percentiles and return max(1, S)."""
     detached = jax.lax.stop_gradient(returns.astype(jnp.float32))
-    p5, p95 = jnp.percentile(detached, jnp.array([5.0, 95.0]))
+    if valid_mask is not None:
+        # Exclude rollouts that started from a terminal state (valid_mask == 0) using
+        # NaN masking so shapes stay static under JIT. Fall back to the previous EMA
+        # bounds if every trajectory in the batch was masked out.
+        mask = jax.lax.stop_gradient(jnp.asarray(valid_mask) > 0)
+        masked_returns = jnp.where(mask[:, None], detached, jnp.nan)
+        p5, p95 = jnp.nanpercentile(masked_returns, jnp.array([5.0, 95.0]))
+        has_valid = jnp.any(mask)
+        p5 = jnp.where(has_valid, p5, state.low)
+        p95 = jnp.where(has_valid, p95, state.high)
+    else:
+        p5, p95 = jnp.percentile(detached, jnp.array([5.0, 95.0]))
     decay_f = jnp.asarray(decay, dtype=jnp.float32)
     low = decay_f * state.low + (1.0 - decay_f) * p5
     high = decay_f * state.high + (1.0 - decay_f) * p95
@@ -99,11 +111,12 @@ class Actor(nnx.Module):
         action_dists: TruncatedNormal,  # Samples are shape [B T A]
         *,
         return_scale: Float[Array, ""] | float = 1.0,
+        start_cont: Float[Array, " Batch"] | None = None,
         per_step: bool = False,
     ) -> tuple[ActorLoss, Float[Array, "Batch Time"]]:
         # The actor *maximises* the return, so we return the negative value,
         # which the optimiser will minimise, plus an entropy term to encourage exploration
-        weights = compute_step_weights(continues, cfg.discount)
+        weights = compute_step_weights(continues, cfg.discount, start_cont=start_cont)
         scale = jax.lax.stop_gradient(jnp.asarray(return_scale, dtype=jnp.float32))
         reward_loss = -(weights * td_return / scale)
         entropy_loss = -cfg.actor_entropy_weight * (weights * action_dists.entropy())
@@ -128,6 +141,7 @@ class Actor(nnx.Module):
         action_dists: TruncatedNormal,  # Samples are shape [B T A]
         *,
         return_scale: Float[Array, ""] | float = 1.0,
+        start_cont: Float[Array, " Batch"] | None = None,
         per_step: bool = False,
     ) -> tuple[ActorLoss, Float[Array, "Batch Time"], Float[Array, "Batch Time"]]:
         # We need an extra value - one for each transition + the terminal value
@@ -142,6 +156,7 @@ class Actor(nnx.Module):
             continues,
             action_dists,
             return_scale=return_scale,
+            start_cont=start_cont,
             per_step=per_step,
         )
         return losses, td_return, weights
@@ -211,11 +226,16 @@ def compute_td_lambda_returns(
 
 
 def compute_step_weights(
-    continues: Float[Array, "B T"], discount: float
+    continues: Float[Array, "B T"],
+    discount: float,
+    start_cont: Float[Array, " B"] | None = None,
 ) -> Float[Array, "B T"]:
     """Dreamer discounts subsequent steps contributing to the loss based on their continue
     prediction. Ie. if we think a step should come *after* the end of an episode (cont_i=0),
     then we want to disregard any contribution it makes to the loss.
+
+    When ``start_cont`` is provided, trajectories starting at a terminal state
+    (``start_cont == 0``) receive zero weight across the entire horizon.
     """
     chex.assert_rank(continues, 2)
     discounts = discount * continues
@@ -225,7 +245,11 @@ def compute_step_weights(
     # but we want weights for the state before. So we offset our array of weights from:
     # [w0, w1, ..., wT] -> [1, w0, ..., wT-1]
     B, _T = continues.shape
-    first = jnp.ones(shape=(B, 1))
-    rest = cumulative_discounts[:, :-1]
+    if start_cont is None:
+        first = jnp.ones(shape=(B, 1), dtype=jnp.float32)
+    else:
+        chex.assert_shape(start_cont, (B,))
+        first = start_cont.astype(jnp.float32)[:, None]
+    rest = first * cumulative_discounts[:, :-1]
     weights, _ = pack([first, rest], "B *")
     return jax.lax.stop_gradient(weights)

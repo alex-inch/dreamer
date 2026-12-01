@@ -18,21 +18,15 @@ class ReplaySample:
     env_indices: Int[np.ndarray, " Batch"]
 
 
-def _prepend_first_step(
-    first: Shaped[np.ndarray, "Batch ..."],
-    rest: Shaped[np.ndarray, "Batch Time ..."],
-) -> Array:
-    """Concatenate the initial step onto a sequence of length T to form a length T+1 JAX array."""
-    return jnp.asarray(np.concatenate([first[:, None], rest], axis=1))
-
-
 class ReplayBuffer:
-    """Host-side ring buffer storing per-environment transition streams.
+    """Host-side ring buffer storing per-environment step streams.
 
-    Stores transitions in NumPy arrays of shape ``(time_capacity, num_envs, ...)`` so large
-    buffers don't sit on GPU/MPS memory. Sampled sequences are contiguous within a single
-    episode (never crossing a reset) and include the cached RSSM state at the start of the
-    sequence so training can warm-start mid-episode.
+    Stores one observation step per slot in NumPy arrays of shape
+    ``(num_envs, time_capacity, ...)`` with independent per-environment ring cursors so
+    asynchronous episode endings can append their terminal/truncated final observation
+    inline. Sampled sequences have length ``sequence_length``, can span episode
+    boundaries (using ``is_first`` to reset the RSSM mid-sequence), and never cross a
+    ring-buffer wraparound seam.
     """
 
     def __init__(self, capacity: int, sequence_length: int, seed: int = 0) -> None:
@@ -42,33 +36,49 @@ class ReplayBuffer:
 
         self.num_envs = 0
         self.time_capacity = 0
-        self.cursor = 0
-        self.size = 0
-        self.data: dict[str, Shaped[np.ndarray, "Capacity Envs ..."]] = {}
-
-        # Cached (ring_idx, env_idx) pairs for all valid contiguous windows.
-        # Invalidated whenever new transitions are written.
-        self._valid_starts_cache: (
-            tuple[Int[np.ndarray, " N"], Int[np.ndarray, " N"]] | None
-        ) = None
+        self.cursors: Int[np.ndarray, " Envs"] = np.empty(0, dtype=int)
+        self.sizes: Int[np.ndarray, " Envs"] = np.empty(0, dtype=int)
+        self.data: dict[str, Shaped[np.ndarray, "Envs Capacity ..."]] = {}
 
     def __len__(self) -> int:
-        return self.size * self.num_envs
+        return int(self.sizes.sum())
+
+    def _valid_counts(self) -> Int[np.ndarray, " Envs"]:
+        """Number of valid contiguous length-``sequence_length`` windows per env."""
+        return np.maximum(0, self.sizes - self.sequence_length + 1)
 
     @property
     def ready(self) -> bool:
         """Whether the buffer contains at least one valid contiguous sequence."""
-        start_times, _ = self._valid_starts()
-        return start_times.size > 0
+        return bool(self._valid_counts().sum() > 0)
 
     def _allocate(self, sample_row: dict[str, Shaped[np.ndarray, "Envs ..."]]) -> None:
-        """Lazily allocate ring-buffer arrays once we know the env count, shapes, and dtypes."""
+        """Lazily allocate per-env ring buffers once we know env count, shapes, and dtypes."""
         self.num_envs = sample_row["obs"].shape[0]
         self.time_capacity = self.capacity // self.num_envs
+        self.cursors = np.zeros(self.num_envs, dtype=int)
+        self.sizes = np.zeros(self.num_envs, dtype=int)
         self.data = {
-            name: np.empty((self.time_capacity, *value.shape), dtype=value.dtype)
+            name: np.empty(
+                (self.num_envs, self.time_capacity, *value.shape[1:]),
+                dtype=value.dtype,
+            )
             for name, value in sample_row.items()
         }
+
+    def _append(
+        self,
+        env_indices: Int[np.ndarray, " K"],
+        step: dict[str, Shaped[np.ndarray, "K ..."]],
+    ) -> None:
+        """Write one step row for each env in ``env_indices`` and advance their cursors."""
+        write_pos = self.cursors[env_indices]
+        for name, value in step.items():
+            self.data[name][env_indices, write_pos] = value
+        self.cursors[env_indices] = (write_pos + 1) % self.time_capacity
+        self.sizes[env_indices] = np.minimum(
+            self.sizes[env_indices] + 1, self.time_capacity
+        )
 
     def add(
         self,
@@ -81,120 +91,98 @@ class ReplayBuffer:
         truncated: Bool[np.ndarray, " Envs"],
         hidden: Float[Array | np.ndarray, "Envs Hidden"],
         latent: Float[Array | np.ndarray, "Envs Latent"],
+        post_hidden: Float[Array | np.ndarray, "Envs Hidden"],
+        post_latent: Float[Array | np.ndarray, "Envs Latent"],
         prev_action: Float[np.ndarray, "Envs Action"],
         prev_reward: Float[np.ndarray, " Envs"],
-        prev_cont: Float[np.ndarray, " Envs"],
         is_first: Bool[np.ndarray, " Envs"],
     ) -> None:
-        """Append one vectorised environment step to the ring buffer."""
+        """Append one vectorised transition to the per-env step streams.
+
+        Every environment writes its pre-step observation; environments that terminated or
+        truncated additionally write their post-step ``next_obs`` so terminal rewards and
+        ``cont = 0`` flags live inline right before the next episode's ``is_first`` step.
+        """
+        obs_arr = np.asarray(obs)
+        is_first_arr = np.asarray(is_first, dtype=bool)
+        prev_action_arr = np.where(
+            is_first_arr[:, None],
+            np.float32(0.0),
+            np.asarray(prev_action, dtype=np.float32),
+        )
         step = {
-            "obs": np.asarray(obs),
-            "action": np.asarray(action),
-            "next_obs": np.asarray(next_obs),
-            "reward": np.asarray(reward),
-            "terminated": np.asarray(terminated),
-            "truncated": np.asarray(truncated),
+            "obs": obs_arr,
+            "prev_action": prev_action_arr,
+            "reward": np.asarray(prev_reward, dtype=np.float32),
+            "cont": np.ones(obs_arr.shape[0], dtype=np.float32),
+            "is_first": is_first_arr,
             "hidden": np.asarray(hidden),
             "latent": np.asarray(latent),
-            "prev_action": np.asarray(prev_action),
-            "prev_reward": np.asarray(prev_reward),
-            "prev_cont": np.asarray(prev_cont),
-            "is_first": np.asarray(is_first),
         }
 
         if not self.data:
             self._allocate(step)
 
-        for name, value in step.items():
-            self.data[name][self.cursor] = value
+        all_envs = np.arange(self.num_envs)
+        self._append(all_envs, step)
 
-        self.cursor = (self.cursor + 1) % self.time_capacity
-        self.size = min(self.size + 1, self.time_capacity)
-        self._valid_starts_cache = None
+        terminated_arr = np.asarray(terminated, dtype=bool)
+        truncated_arr = np.asarray(truncated, dtype=bool)
+        done = np.flatnonzero(terminated_arr | truncated_arr)
+        if done.size > 0:
+            end_step = {
+                "obs": np.asarray(next_obs)[done],
+                "prev_action": np.asarray(action, dtype=np.float32)[done],
+                "reward": np.asarray(reward, dtype=np.float32)[done],
+                "cont": (~terminated_arr[done]).astype(np.float32),
+                "is_first": np.zeros(done.size, dtype=bool),
+                "hidden": np.asarray(post_hidden)[done],
+                "latent": np.asarray(post_latent)[done],
+            }
+            self._append(done, end_step)
 
-    def _valid_starts(self) -> tuple[Int[np.ndarray, " N"], Int[np.ndarray, " N"]]:
-        """Return all (ring_index, env_index) starts whose sequence stays within one episode."""
-        if self._valid_starts_cache is not None:
-            return self._valid_starts_cache
+    def _sample_window_starts(
+        self, batch_size: int
+    ) -> tuple[Int[np.ndarray, " Batch"], Int[np.ndarray, " Batch"]]:
+        """Sample ``(env_index, ring_start_pos)`` uniformly across all valid windows."""
+        valid_counts = self._valid_counts()
+        total_valid = int(valid_counts.sum())
+        if total_valid == 0:
+            raise ValueError("Replay buffer does not contain any complete sequences yet.")
 
-        seq_len = self.sequence_length
-        if self.size < seq_len:
-            return np.empty(0, dtype=int), np.empty(0, dtype=int)
+        # Map a uniform index in [0, total_valid) onto (env, start_offset) pairs.
+        # Using side="right" skips any environment that currently has 0 valid windows.
+        cumulative_counts = np.cumsum(valid_counts)
+        flat_indices = self.rng.integers(total_valid, size=batch_size)
+        env_indices = np.searchsorted(cumulative_counts, flat_indices, side="right")
 
-        # Unwrap the ring buffer into chronological order (oldest -> newest).
-        oldest = self.cursor - self.size
-        chronological_idx = (oldest + np.arange(self.size)) % self.time_capacity
+        # Subtract the starting flat index of each chosen env to get its local offset
+        # in chronological order (0 = oldest valid step in that env's ring buffer).
+        env_bases = np.concatenate((np.zeros(1, dtype=int), cumulative_counts[:-1]))
+        start_offsets = flat_indices - env_bases[env_indices]
 
-        # An episode boundary sits between step t and t+1 if step t ended the episode
-        # OR step t+1 was flagged as a manual reset via is_first.
-        episode_ended = (
-            self.data["terminated"][chronological_idx]
-            | self.data["truncated"][chronological_idx]
-        )
-        starts_new_episode = self.data["is_first"][chronological_idx[1:]]
-        boundary_after_step = episode_ended[:-1] | starts_new_episode
-
-        # Assign a monotonic episode ID to each timestep per env. A window of length
-        # `seq_len` is valid iff its first and last steps share the same episode ID.
-        episode_id = np.concatenate(
-            [
-                np.zeros((1, self.num_envs), dtype=int),
-                np.cumsum(boundary_after_step, axis=0),
-            ],
-            axis=0,
-        )
-        window_stays_in_episode = (
-            episode_id[seq_len - 1 :] == episode_id[: self.size - seq_len + 1]
-        )
-        start_offsets, env_indices = np.nonzero(window_stays_in_episode)
-
-        self._valid_starts_cache = chronological_idx[start_offsets], env_indices
-        return self._valid_starts_cache
+        oldest_positions = self.cursors[env_indices] - self.sizes[env_indices]
+        start_positions = (oldest_positions + start_offsets) % self.time_capacity
+        return env_indices, start_positions
 
     def sample(self, batch_size: int) -> ReplaySample:
-        """Sample a batch of contiguous sequences of length ``sequence_length + 1``."""
-        valid_starts, valid_envs = self._valid_starts()
-        chosen = self.rng.integers(valid_starts.size, size=batch_size)
+        """Sample a batch of contiguous step sequences of length ``sequence_length``."""
+        env_indices, start_positions = self._sample_window_starts(batch_size)
 
-        start_positions = valid_starts[chosen]
-        env_indices = valid_envs[chosen]
-        positions = (
-            start_positions[:, None] + np.arange(self.sequence_length)
-        ) % self.time_capacity
+        # Unwrap each window forward from its ring start position without crossing the
+        # ring seam (guaranteed because start_offset <= size - sequence_length).
+        step_offsets = np.arange(self.sequence_length)
+        positions = (start_positions[:, None] + step_offsets) % self.time_capacity
 
-        # Each sequence of L transitions spans L+1 observations:
-        #   step 0:     obs[0], prev_action[0], prev_reward[0], prev_cont[0], is_first[0]
-        #   steps 1..L: next_obs[0..L-1], action[0..L-1], reward[0..L-1], ~terminated[0..L-1], False
-        first_idx = (start_positions, env_indices)
-        seq_idx = (positions, env_indices[:, None])
-
-        observation = _prepend_first_step(
-            self.data["obs"][first_idx],
-            self.data["next_obs"][seq_idx],
-        )
-        prev_action = _prepend_first_step(
-            self.data["prev_action"][first_idx],
-            self.data["action"][seq_idx],
-        )
-        reward = _prepend_first_step(
-            self.data["prev_reward"][first_idx],
-            self.data["reward"][seq_idx],
-        )
-        cont = _prepend_first_step(
-            self.data["prev_cont"][first_idx],
-            (~self.data["terminated"][seq_idx]).astype(np.float32),
-        )
-        is_first = _prepend_first_step(
-            self.data["is_first"][first_idx],
-            np.zeros((batch_size, self.sequence_length), dtype=bool),
-        )
+        seq_idx = (env_indices[:, None], positions)
+        first_idx = (env_indices, start_positions)
 
         batch = DreamerBatch(
-            observation=observation,
-            prev_action=prev_action,
-            reward=reward,
-            cont=cont,
-            is_first=is_first,
+            observation=jnp.asarray(self.data["obs"][seq_idx]),
+            prev_action=jnp.asarray(self.data["prev_action"][seq_idx]),
+            reward=jnp.asarray(self.data["reward"][seq_idx]),
+            cont=jnp.asarray(self.data["cont"][seq_idx]),
+            is_first=jnp.asarray(self.data["is_first"][seq_idx]),
         )
         initial_state = (
             jnp.asarray(self.data["hidden"][first_idx]),
@@ -215,10 +203,11 @@ class ReplayBuffer:
     ) -> None:
         """Write updated RSSM states back into replay so future samples warm-start cleanly.
 
-        The world model unrolls over ``L + 1`` steps, where the output at step ``t`` is the
-        RSSM state entering step ``t + 1``. So outputs ``0 .. L - 2`` (i.e. ``[:, :-2]``)
-        correspond to the cached initial states for ``sample.positions[:, 1:]``.
+        The world model unrolls over ``T = sequence_length`` steps, where the output at
+        step ``t`` is the RSSM state entering step ``t + 1``. So outputs ``0 .. T - 2``
+        (i.e. ``[:, :-1]``) correspond to the cached initial states for
+        ``sample.positions[:, 1:]``.
         """
-        target_idx = (sample.positions[:, 1:], sample.env_indices[:, None])
-        self.data["hidden"][target_idx] = np.asarray(hidden)[:, :-2]
-        self.data["latent"][target_idx] = np.asarray(latent)[:, :-2]
+        target_idx = (sample.env_indices[:, None], sample.positions[:, 1:])
+        self.data["hidden"][target_idx] = np.asarray(hidden)[:, :-1]
+        self.data["latent"][target_idx] = np.asarray(latent)[:, :-1]
