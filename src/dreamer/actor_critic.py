@@ -110,6 +110,8 @@ class Actor(nnx.Module):
         continues: Float[Array, "Batch Time"],
         action_dists: TruncatedNormal,  # Samples are shape [B T A]
         *,
+        actions: Float[Array, "Batch Time Action"] | None = None,
+        values: Float[Array, "Batch Time"] | None = None,
         return_scale: Float[Array, ""] | float = 1.0,
         start_cont: Float[Array, " Batch"] | None = None,
         per_step: bool = False,
@@ -118,7 +120,19 @@ class Actor(nnx.Module):
         # which the optimiser will minimise, plus an entropy term to encourage exploration
         weights = compute_step_weights(continues, cfg.discount, start_cont=start_cont)
         scale = jax.lax.stop_gradient(jnp.asarray(return_scale, dtype=jnp.float32))
-        reward_loss = -(weights * td_return / scale)
+        if cfg.actor_grad == "dynamics":
+            reward_loss = -(weights * td_return / scale)
+        elif cfg.actor_grad == "reinforce":
+            if actions is None or values is None:
+                raise ValueError(
+                    "REINFORCE actor loss requires `actions` and baseline `values`."
+                )
+            chex.assert_equal_shape((td_return, values))
+            advantage = jax.lax.stop_gradient((td_return - values) / scale)
+            log_probs = action_dists.log_prob(jax.lax.stop_gradient(actions))
+            reward_loss = -(weights * log_probs * advantage)
+        else:
+            raise ValueError(f"Unknown actor_grad mode: {cfg.actor_grad!r}")
         entropy_loss = -cfg.actor_entropy_weight * (weights * action_dists.entropy())
         if not per_step:
             reward_loss = reward_loss.mean()
@@ -140,6 +154,7 @@ class Actor(nnx.Module):
         values: Float[Array, "Batch Time+1"],
         action_dists: TruncatedNormal,  # Samples are shape [B T A]
         *,
+        actions: Float[Array, "Batch Time Action"] | None = None,
         return_scale: Float[Array, ""] | float = 1.0,
         start_cont: Float[Array, " Batch"] | None = None,
         per_step: bool = False,
@@ -155,6 +170,8 @@ class Actor(nnx.Module):
             td_return,
             continues,
             action_dists,
+            actions=actions,
+            values=values[..., :-1],
             return_scale=return_scale,
             start_cont=start_cont,
             per_step=per_step,

@@ -23,16 +23,21 @@ class ImaginationTrajectory:
     action_dist: TruncatedNormal
 
 
-@nnx.scan(in_axes=(None, None, None, nnx.Carry, 0), out_axes=(nnx.Carry, 1))
-def imagination_step(
-    wm: DreamerWM, actor: Actor, critic: Critic, state: RSSMOut, key: Array
+def _imagination_step_body(
+    wm: DreamerWM,
+    actor: Actor,
+    critic: Critic,
+    state: RSSMOut,
+    key: Array,
+    *,
+    stop_action_grad: bool,
 ) -> tuple[RSSMOut, ImaginationTrajectory]:
-
     features = state.joint_latent
     action_dist = actor(features)
     action = action_dist.sample(seed=key)
 
-    next_state = wm.imagine_step(state, action)
+    step_action = jax.lax.stop_gradient(action) if stop_action_grad else action
+    next_state = wm.imagine_step(state, step_action)
 
     output = ImaginationTrajectory(
         state=state,
@@ -44,6 +49,24 @@ def imagination_step(
     return next_state, output
 
 
+@nnx.scan(in_axes=(None, None, None, nnx.Carry, 0), out_axes=(nnx.Carry, 1))
+def imagination_step(
+    wm: DreamerWM, actor: Actor, critic: Critic, state: RSSMOut, key: Array
+) -> tuple[RSSMOut, ImaginationTrajectory]:
+    return _imagination_step_body(
+        wm, actor, critic, state, key, stop_action_grad=False
+    )
+
+
+@nnx.scan(in_axes=(None, None, None, nnx.Carry, 0), out_axes=(nnx.Carry, 1))
+def _detached_imagination_step(
+    wm: DreamerWM, actor: Actor, critic: Critic, state: RSSMOut, key: Array
+) -> tuple[RSSMOut, ImaginationTrajectory]:
+    return _imagination_step_body(
+        wm, actor, critic, state, key, stop_action_grad=True
+    )
+
+
 def run_imagination_rollout(
     wm: DreamerWM,
     actor: Actor,
@@ -51,14 +74,18 @@ def run_imagination_rollout(
     initial_state: RSSMOut,
     horizon: int,
     key: Shaped[Array, ""],
+    *,
+    stop_action_grad: bool = False,
 ) -> tuple[ImaginationTrajectory, Array, Array]:
     assert initial_state.posterior is None
 
     # TODO(Alex): check how batching works here
     keys = jax.random.split(key, horizon)
 
-    # Run imagination
-    final_carry, trajectory = imagination_step(wm, actor, critic, initial_state, keys)
+    # Run imagination (detaching actions into dynamics when using REINFORCE so
+    # actor gradients flow only through log_prob / entropy at each step).
+    step_fn = _detached_imagination_step if stop_action_grad else imagination_step
+    final_carry, trajectory = step_fn(wm, actor, critic, initial_state, keys)
 
     # Our trajectory has N actions, but N+1 states - we need to add the final state onto the trajectory
     #  so we get (s0, s1, ..., sT)

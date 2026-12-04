@@ -61,6 +61,7 @@ def actor_objective(
         sg(initial_states),
         horizon=horizon,
         key=key,
+        stop_action_grad=actor.cfg.actor_grad == "reinforce",
     )
     td_return = compute_td_lambda_returns(actor.cfg, rewards, conts, rollout.value)
     return_scale_state, return_scale = update_return_scale(
@@ -74,6 +75,8 @@ def actor_objective(
         td_return,
         conts,
         rollout.action_dist,
+        actions=rollout.action,
+        values=rollout.value[:, :-1],
         return_scale=return_scale,
         start_cont=start_cont,
     )

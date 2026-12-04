@@ -12,6 +12,7 @@ from dreamer import Dreamer, DreamerConfig
 def small_config(
     dtype: Literal["float32", "bfloat16", "float16"] = "float32",
     observation_type: Literal["state", "image"] = "state",
+    actor_grad: Literal["dynamics", "reinforce"] = "dynamics",
 ) -> DreamerConfig:
     return DreamerConfig(
         wm_hidden_dim=8,
@@ -21,6 +22,7 @@ def small_config(
         state_hidden_dim=8,
         state_embed_dim=8,
         reward_encoding_bins=7,
+        actor_grad=actor_grad,
         dtype=dtype,
         observation_type=observation_type,
     )
@@ -32,9 +34,11 @@ def parameters(model: nnx.Module) -> list[np.ndarray]:
 
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 @pytest.mark.parametrize("observation_type", ["state", "image"])
+@pytest.mark.parametrize("actor_grad", ["dynamics", "reinforce"])
 def test_agent_updates_all_models(
     dtype: Literal["float32", "bfloat16", "float16"],
     observation_type: Literal["state", "image"],
+    actor_grad: Literal["dynamics", "reinforce"],
 ) -> None:
     low = np.linspace(-2, -0.5, 16, dtype=np.float32)
     high = np.linspace(0.1, 2, 16, dtype=np.float32)
@@ -44,7 +48,7 @@ def test_agent_updates_all_models(
     env.action_space = gym.spaces.Box(low, high)
     agent = Dreamer.from_env(
         env,
-        config=small_config(dtype, observation_type),
+        config=small_config(dtype, observation_type, actor_grad),
         batch_size=2,
         sequence_length=2,
         imagination_horizon=2,
