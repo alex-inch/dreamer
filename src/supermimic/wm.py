@@ -4,15 +4,17 @@ Architecture follows SuperMimic (Liao et al., 2026) adapted to single-task contr
 (no multi-interface goal encoder/decoder):
   1. World model (`SuperMimicWM`): deterministic MLP operating directly in
      simulator state space `s_t` conditioned on action `a_t` and per-episode sim
-     context `xi` (domain-randomization parameters), trained on k-step open-loop
-     autoregressive windows (Eq. 1).
+     context `xi` (domain-randomization parameters), with online running input
+     normalization and channel-averaged k-step open-loop autoregressive loss
+     (Eq. 1).
   2. Actor (`Actor`): deterministic MLP mapping (noisy) observations `o_t` to
-     bounded continuous actions; exploration noise is added only during simulator
-     collection. Trained by BPTT through the frozen world model over H imagined
-     steps with differentiable soft survival weights (Eq. 2).
+     continuous actions with online running observation normalization;
+     exploration noise is added only during simulator collection. Trained by
+     BPTT through the frozen world model over H imagined steps with
+     differentiable soft survival weights and optional value clamping (Eq. 2).
   3. Critic (`Critic`): privileged MLP `V(s_t, xi)` with no EMA target network,
-     fit over multiple shuffled epochs to GAE(lambda) targets computed backward
-     over the imagined rollout (Eq. 3).
+     fit over multiple shuffled epochs to (optionally clamped) GAE(lambda)
+     targets computed backward over the imagined rollout (Eq. 3).
 """
 
 from collections.abc import Callable
@@ -51,11 +53,15 @@ class SuperMimicConfig:
     residual_dynamics: bool = True  # s_{t+1} = s_t + delta
     learned_obs_head: bool = False  # if False, o_t is from s_t[:obs_dim]
     use_layer_norm: bool = True
-    activation: Literal["elu", "silu", "gelu", "relu"] = "elu"
+    activation: Literal["elu", "silu", "gelu", "relu"] = "gelu"
+    normalize_inputs: bool = True  # online EmpiricalNormalizer on WM/actor/critic inputs
+    norm_eps: float = 1e-2  # denominator floor in (x - mean) / (std + eps)
+    detach_wm_heads: bool = True  # stop-grad states into reward/term/obs heads during WM fit
 
-    # Actor & critic architecture (paper Table A.4: critic (256, 128), no EMA target)
+    # Actor & critic architecture (official: GELU, critic (256, 128), no EMA target)
     actor_hidden_dims: tuple[int, ...] = (256, 256)
     critic_hidden_dims: tuple[int, ...] = (256, 128)
+    squash_actions: bool = True  # tanh-bound actor outputs to [action_low, action_high]
 
     # Loss weights for Eq. 1
     state_loss_weight: float = 1.0
@@ -63,19 +69,24 @@ class SuperMimicConfig:
     obs_loss_weight: float = 1.0
     term_loss_weight: float = 1.0
 
-    # Imagination, exploration & RL (paper Table A.5)
+    # Imagination, exploration & RL (official defaults)
     window_length: int = 8  # k-step autoregressive WM fit
     imagination_horizon: int = 32  # H-step BPTT rollout
     discount: float = 0.99  # gamma
     gae_lambda: float = 0.95  # lambda
     action_noise_std: float = 0.1  # collection exploration noise epsilon_t
     obs_noise_std: float = 0.0  # sensor noise eta_t re-added during imagination
+    reward_min: float | None = None  # optional lower clamp on imagined rewards
+    reward_max: float | None = None  # optional upper clamp (also sets default value_max)
+    value_min: float | None = None  # optional lower clamp on bootstrap & GAE targets
+    value_max: float | None = None  # optional upper clamp on bootstrap & GAE targets
 
-    # Optimization (paper Table A.5)
+    # Optimization (official: constant 2e-4 LR, Muon on hidden Linear kernels + Adam on rest)
+    optimizer: Literal["muon", "adam"] = "muon"
     wm_lr: float = 2e-4
     actor_lr: float = 2e-4
     critic_lr: float = 2e-4
-    lr_decay_steps: int = 250_000
+    lr_decay_steps: int | None = None  # None = constant LR (official); int = cosine decay
     lr_end_factor: float = 0.03
     grad_clip_norm: float = 1.0
     actor_grad_clip_elem: float = 0.1
@@ -89,6 +100,22 @@ class SuperMimicConfig:
     @property
     def activation_fn(self) -> Callable[[Array], Array]:
         return getattr(nnx, self.activation)
+
+    @property
+    def resolved_value_min(self) -> float | None:
+        if self.value_min is not None:
+            return self.value_min
+        if self.reward_min is not None and self.discount < 1.0:
+            return self.reward_min / (1.0 - self.discount)
+        return None
+
+    @property
+    def resolved_value_max(self) -> float | None:
+        if self.value_max is not None:
+            return self.value_max
+        if self.reward_max is not None and self.discount < 1.0:
+            return self.reward_max / (1.0 - self.discount)
+        return None
 
 
 @chex.dataclass
@@ -140,8 +167,74 @@ class ImaginationRollout:
 # ── Building Blocks ───────────────────────────────────────────────────────────
 
 
+class _HiddenKernelParam(nnx.Param):
+    """Parameter marker for hidden Linear weight matrices optimized by Muon."""
+
+
+class EmpiricalNormalizer(nnx.Module):
+    """Online running mean/std normalizer matching rsl_rl EmpiricalNormalization.
+
+    Stores statistics as `nnx.BatchStat` so optimizers ignore them while Orbax
+    checkpoints automatically save and restore them. Forward calls are pure and
+    read-only (safe inside `nnx.scan` and `nnx.value_and_grad`); call `update()`
+    explicitly on fresh simulator batches.
+    """
+
+    def __init__(self, dim: int, *, eps: float = 1e-2, enabled: bool = True) -> None:
+        self.dim = dim
+        self.eps = eps
+        self.enabled = enabled
+        self.mean = nnx.BatchStat(jnp.zeros((dim,), dtype=jnp.float32))
+        self.var = nnx.BatchStat(jnp.ones((dim,), dtype=jnp.float32))
+        self.std = nnx.BatchStat(jnp.ones((dim,), dtype=jnp.float32))
+        self.count = nnx.BatchStat(jnp.array(0.0, dtype=jnp.float32))
+
+    def __call__(self, x: Float[Array, "... D"]) -> Float[Array, "... D"]:
+        if not self.enabled or self.dim == 0:
+            return x
+        mean = jax.lax.stop_gradient(self.mean[...])
+        std = jax.lax.stop_gradient(self.std[...])
+        return (x - mean) / (std + self.eps)
+
+    def update(self, x: Float[Array, "... D"]) -> None:
+        """Update running mean and variance with a batch of samples via Chan/Welford."""
+        if not self.enabled or self.dim == 0:
+            return
+        flat = jnp.reshape(jnp.asarray(x, dtype=jnp.float32), (-1, self.dim))
+        n = jnp.asarray(flat.shape[0], dtype=jnp.float32)
+        batch_mean = jnp.mean(flat, axis=0)
+        batch_var = jnp.var(flat, axis=0)
+
+        old_count = self.count[...]
+        new_count = old_count + n
+        denom = jnp.maximum(new_count, 1.0)
+        delta = batch_mean - self.mean[...]
+        new_mean = self.mean[...] + delta * (n / denom)
+
+        m2_old = self.var[...] * old_count
+        m2_batch = batch_var * n
+        m2_new = m2_old + m2_batch + jnp.square(delta) * (old_count * n / denom)
+        new_var = jnp.where(
+            new_count > 0.0,
+            m2_new / denom,
+            jnp.ones_like(self.var[...]),
+        )
+        new_std = jnp.sqrt(jnp.maximum(new_var, 0.0))
+
+        self.mean[...] = new_mean
+        self.var[...] = new_var
+        self.std[...] = new_std
+        self.count[...] = new_count
+
+
 class _MLP(nnx.Module):
-    """Feed-forward MLP with optional LayerNorm after each hidden linear layer."""
+    """Feed-forward MLP with optional LayerNorm after each hidden linear layer.
+
+    Hidden linear kernels (strictly between the first and last Linear layer) are
+    tagged as `_HiddenKernelParam` so Muon optimizes them while Adam optimizes
+    the input/output layers, biases, and LayerNorm parameters (matching official
+    `build_optimizers`).
+    """
 
     def __init__(
         self,
@@ -155,8 +248,11 @@ class _MLP(nnx.Module):
     ) -> None:
         layers: list[Callable[[Array], Array]] = []
         dim = in_dim
-        for width in hidden_dims:
-            layers.append(nnx.Linear(dim, width, dtype=jnp.float32, rngs=rngs))
+        for idx, width in enumerate(hidden_dims):
+            linear = nnx.Linear(dim, width, dtype=jnp.float32, rngs=rngs)
+            if idx > 0:
+                linear.kernel = _HiddenKernelParam(linear.kernel[...])
+            layers.append(linear)
             if use_layer_norm:
                 layers.append(nnx.LayerNorm(width, dtype=jnp.float32, rngs=rngs))
             layers.append(activation_fn)
@@ -168,6 +264,18 @@ class _MLP(nnx.Module):
         for layer in self.layers:
             x = layer(x)
         return x
+
+
+def _clip_optional(
+    x: Array,
+    min_val: float | None,
+    max_val: float | None,
+) -> Array:
+    if min_val is not None:
+        x = jnp.maximum(x, jnp.asarray(min_val, dtype=x.dtype))
+    if max_val is not None:
+        x = jnp.minimum(x, jnp.asarray(max_val, dtype=x.dtype))
+    return x
 
 
 # ── World Model (§3.2) ────────────────────────────────────────────────────────
@@ -191,10 +299,11 @@ class Dynamics(nnx.Module):
     def __call__(
         self,
         state: Float[Array, "B S"],
-        action: Float[Array, "B A"],
+        state_norm: Float[Array, "B S"],
+        action_norm: Float[Array, "B A"],
         context: Float[Array, "B C"],
     ) -> Float[Array, "B S"]:
-        inputs, _ = pack([state, action, context], "B *")
+        inputs, _ = pack([state_norm, action_norm, context], "B *")
         out = self.net(inputs)
         if self.residual:
             return state + out
@@ -205,7 +314,8 @@ class SuperMimicWM(nnx.Module):
     """Deterministic differentiable world model operating directly in sim state space.
 
     Contains:
-      - `dynamics`: `(s_t, a_t, xi) -> s_{t+1}`
+      - `state_normalizer` / `action_normalizer`: online running input normalizers
+      - `dynamics`: `(s_t, a_t, xi) -> s_{t+1}` (predicts in stationary state space)
       - `reward_head`: `(s_t, a_t, s_{t+1}, xi) -> r_{t+1}`
       - `term_head`: `(s_{t+1}, xi) -> termination logit`
       - `obs_head`: optional `(s_t, xi) -> noise-free o_bar_t` (otherwise slices `s_t[:obs_dim]`)
@@ -213,6 +323,12 @@ class SuperMimicWM(nnx.Module):
 
     def __init__(self, cfg: SuperMimicConfig, *, rngs: nnx.Rngs) -> None:
         self.cfg = cfg
+        self.state_normalizer = EmpiricalNormalizer(
+            cfg.state_dim, eps=cfg.norm_eps, enabled=cfg.normalize_inputs
+        )
+        self.action_normalizer = EmpiricalNormalizer(
+            cfg.action_dim, eps=cfg.norm_eps, enabled=cfg.normalize_inputs
+        )
         self.dynamics = Dynamics(cfg, rngs=rngs)
         self.reward_head = _MLP(
             2 * cfg.state_dim + cfg.action_dim + cfg.context_dim,
@@ -243,13 +359,21 @@ class SuperMimicWM(nnx.Module):
             else None
         )
 
+    def update_normalizers(
+        self, state: Float[Array, "... S"], action: Float[Array, "... A"]
+    ) -> None:
+        """Update running state and action input normalizers from fresh sim data."""
+        self.state_normalizer.update(state)
+        self.action_normalizer.update(action)
+
     def predict_obs(
         self, state: Float[Array, "B S"], context: Float[Array, "B C"]
     ) -> Float[Array, "B O"]:
         """Predict noise-free actor observation `o_bar_t` from sim state `s_t`."""
         if self.obs_head is None:
             return state[:, : self.cfg.resolved_obs_dim]
-        inputs, _ = pack([state, context], "B *")
+        state_norm = self.state_normalizer(state)
+        inputs, _ = pack([state_norm, context], "B *")
         return self.obs_head(inputs)
 
     def step(
@@ -257,12 +381,27 @@ class SuperMimicWM(nnx.Module):
         state: Float[Array, "B S"],
         action: Float[Array, "B A"],
         context: Float[Array, "B C"],
+        *,
+        detach_heads: bool = False,
     ) -> tuple[Float[Array, "B S"], Float[Array, " B"], Float[Array, " B"]]:
         """Advance one control step: `(s_t, a_t, xi) -> (s_{t+1}, r_{t+1}, term_logit_{t+1})`."""
-        next_state = self.dynamics(state, action, context)
-        reward_in, _ = pack([state, action, next_state, context], "B *")
+        state_norm = self.state_normalizer(state)
+        action_norm = self.action_normalizer(action)
+        next_state = self.dynamics(state, state_norm, action_norm, context)
+
+        head_state_norm = (
+            jax.lax.stop_gradient(state_norm) if detach_heads else state_norm
+        )
+        head_next_state = (
+            jax.lax.stop_gradient(next_state) if detach_heads else next_state
+        )
+        head_next_state_norm = self.state_normalizer(head_next_state)
+
+        reward_in, _ = pack(
+            [head_state_norm, action_norm, head_next_state_norm, context], "B *"
+        )
         reward = rearrange(self.reward_head(reward_in), "B 1 -> B")
-        term_in, _ = pack([next_state, context], "B *")
+        term_in, _ = pack([head_next_state_norm, context], "B *")
         term_logit = rearrange(self.term_head(term_in), "B 1 -> B")
         return next_state, reward, term_logit
 
@@ -271,22 +410,41 @@ class SuperMimicWM(nnx.Module):
         initial_state: Float[Array, "B S"],
         actions: Float[Array, "B K A"],
         context: Float[Array, "B C"],
+        *,
+        valid: Float[Array, "B K"] | None = None,
+        detach_heads: bool = False,
     ) -> WMUnrollOut:
-        """Roll the world model forward open-loop for `k` steps on logged actions."""
+        """Roll the world model forward open-loop for `k` steps on logged actions.
 
-        @nnx.scan(in_axes=(None, nnx.Carry, 1, None), out_axes=(nnx.Carry, 1))
+        When `valid` is provided, steps after an episode boundary freeze the
+        recurrent state carry so post-reset actions never drive a terminal state
+        into numerical blow-up.
+        """
+        valid_mask = (
+            jnp.ones(actions.shape[:2], dtype=jnp.float32)
+            if valid is None
+            else valid.astype(jnp.float32)
+        )
+
+        @nnx.scan(in_axes=(None, nnx.Carry, 1, 1, None), out_axes=(nnx.Carry, 1))
         def _rollout_step(
             wm: SuperMimicWM,
             state: Float[Array, "B S"],
             action: Float[Array, "B A"],
+            step_valid: Float[Array, " B"],
             ctx: Float[Array, "B C"],
         ):
-            next_state, reward, term_logit = wm.step(state, action, ctx)
-            obs = wm.predict_obs(next_state, ctx)
-            return next_state, (next_state, reward, term_logit, obs)
+            next_state, reward, term_logit = wm.step(
+                state, action, ctx, detach_heads=detach_heads
+            )
+            obs_in = jax.lax.stop_gradient(next_state) if detach_heads else next_state
+            obs = wm.predict_obs(obs_in, ctx)
+            alive = rearrange(step_valid > 0.5, "B -> B 1")
+            carry_state = jnp.where(alive, next_state, jax.lax.stop_gradient(state))
+            return carry_state, (next_state, reward, term_logit, obs)
 
         _, (next_states, rewards, term_logits, obs) = _rollout_step(
-            self, initial_state, actions, context
+            self, initial_state, actions, valid_mask, context
         )
         return WMUnrollOut(
             next_states=next_states,
@@ -301,19 +459,21 @@ class SuperMimicWM(nnx.Module):
         batch: WMWindowBatch,
         cfg: SuperMimicConfig,
     ) -> WMLosses:
-        """Compute Eq. 1 multi-step autoregressive world-model losses."""
+        """Compute Eq. 1 multi-step autoregressive world-model losses (channel-averaged)."""
         if batch.valid is None:
             mask = jnp.ones_like(batch.rewards, dtype=jnp.float32)
         else:
             mask = batch.valid.astype(jnp.float32)
+        mask_bool = mask > 0.5
         denom = jnp.maximum(mask.sum(), 1.0)
 
         def masked_mean(per_step: Float[Array, "B K"]) -> Float[Array, ""]:
-            return (per_step * mask).sum() / denom
+            return jnp.where(mask_bool, per_step, 0.0).sum() / denom
 
-        # Per-step squared L2 error summed across feature dims, matching Eq. 1.
+        # Channel-averaged MSE matching official wm_learner.py so state_loss stays
+        # comparable in scale to scalar reward_loss and term_loss.
         state_sq = reduce(
-            jnp.square(preds.next_states - batch.next_states), "B K S -> B K", "sum"
+            jnp.square(preds.next_states - batch.next_states), "B K S -> B K", "mean"
         )
         state_loss = masked_mean(state_sq)
 
@@ -327,7 +487,7 @@ class SuperMimicWM(nnx.Module):
 
         if cfg.learned_obs_head:
             assert batch.obs is not None
-            obs_sq = reduce(jnp.square(preds.obs - batch.obs), "B K O -> B K", "sum")
+            obs_sq = reduce(jnp.square(preds.obs - batch.obs), "B K O -> B K", "mean")
             obs_loss = masked_mean(obs_sq)
         else:
             obs_loss = jnp.array(0.0, dtype=jnp.float32)
@@ -344,10 +504,13 @@ class SuperMimicWM(nnx.Module):
 
 
 class Actor(nnx.Module):
-    """Deterministic policy `a_t = pi_theta(o_t)` bounded to `[action_low, action_high]`."""
+    """Deterministic policy `a_t = pi_theta(o_t)` with optional tanh action squashing."""
 
     def __init__(self, cfg: SuperMimicConfig, *, rngs: nnx.Rngs) -> None:
         self.cfg = cfg
+        self.obs_normalizer = EmpiricalNormalizer(
+            cfg.resolved_obs_dim, eps=cfg.norm_eps, enabled=cfg.normalize_inputs
+        )
         self.net = _MLP(
             cfg.resolved_obs_dim,
             cfg.actor_hidden_dims,
@@ -357,18 +520,28 @@ class Actor(nnx.Module):
             rngs=rngs,
         )
 
+    def update_normalizer(self, obs: Float[Array, "... O"]) -> None:
+        """Update running observation input normalizer from fresh sim data."""
+        self.obs_normalizer.update(obs)
+
     def __call__(self, obs: Float[Array, "... O"]) -> Float[Array, "... A"]:
+        raw = self.net(self.obs_normalizer(obs))
+        if not self.cfg.squash_actions:
+            return raw
         lower = jnp.asarray(self.cfg.action_low, dtype=jnp.float32)
         upper = jnp.asarray(self.cfg.action_high, dtype=jnp.float32)
         midpoint = 0.5 * (lower + upper)
         half_range = 0.5 * (upper - lower)
-        return midpoint + half_range * jnp.tanh(self.net(obs))
+        return midpoint + half_range * jnp.tanh(raw)
 
 
 class Critic(nnx.Module):
     """Privileged state-value network `V_psi(s_t, xi)` (no EMA target network)."""
 
     def __init__(self, cfg: SuperMimicConfig, *, rngs: nnx.Rngs) -> None:
+        self.state_normalizer = EmpiricalNormalizer(
+            cfg.state_dim, eps=cfg.norm_eps, enabled=cfg.normalize_inputs
+        )
         self.net = _MLP(
             cfg.state_dim + cfg.context_dim,
             cfg.critic_hidden_dims,
@@ -378,10 +551,15 @@ class Critic(nnx.Module):
             rngs=rngs,
         )
 
+    def update_normalizer(self, state: Float[Array, "... S"]) -> None:
+        """Update running state input normalizer from fresh sim data."""
+        self.state_normalizer.update(state)
+
     def __call__(
         self, state: Float[Array, "B S"], context: Float[Array, "B C"]
     ) -> Float[Array, " B"]:
-        inputs, _ = pack([state, context], "B *")
+        state_norm = self.state_normalizer(state)
+        inputs, _ = pack([state_norm, context], "B *")
         return rearrange(self.net(inputs), "B 1 -> B")
 
 
@@ -404,6 +582,7 @@ def imagine_rollout(
     Maintains differentiable soft survival weights `c_0 = 1`, `c_{t+1} = c_t * (1 - d_{t+1})`
     and re-adds optional sensor noise `eta_t` outside the world model.
     """
+    cfg = wm.cfg
     batch_size = initial_state.shape[0]
     keys = jax.random.split(key, horizon)
     initial_survival = jnp.ones((batch_size,), dtype=jnp.float32)
@@ -429,6 +608,7 @@ def imagine_rollout(
         action = actor_mod(obs)
         value = critic_mod(state, ctx)
         next_state, reward, term_logit = wm_mod.step(state, action, ctx)
+        reward = _clip_optional(reward, cfg.reward_min, cfg.reward_max)
         term_prob = jax.nn.sigmoid(term_logit)
         next_survival = survival * (1.0 - term_prob)
 
@@ -495,7 +675,13 @@ def wm_objective(
     batch: WMWindowBatch,
 ) -> tuple[Float[Array, ""], WMLosses]:
     """World-model training loss over k-step autoregressive replay windows (Eq. 1)."""
-    preds = wm.unroll(batch.initial_state, batch.actions, batch.context)
+    preds = wm.unroll(
+        batch.initial_state,
+        batch.actions,
+        batch.context,
+        valid=batch.valid,
+        detach_heads=wm.cfg.detach_wm_heads,
+    )
     losses = wm.loss_fn(preds, batch, wm.cfg)
     return losses.total(wm.cfg), losses
 
@@ -530,10 +716,11 @@ def actor_objective(
         cfg.discount ** jnp.arange(horizon, dtype=jnp.float32), "H -> 1 H"
     )
     step_terms = discounts * rollout.survival_weights[:, :-1] * rollout.rewards
+    terminal_value = _clip_optional(
+        rollout.values[:, -1], cfg.resolved_value_min, cfg.resolved_value_max
+    )
     bootstrap = (
-        (cfg.discount**horizon)
-        * rollout.survival_weights[:, -1]
-        * rollout.values[:, -1]
+        (cfg.discount**horizon) * rollout.survival_weights[:, -1] * terminal_value
     )
     imagined_return = (reduce(step_terms, "B H -> B", "sum") + bootstrap).mean()
     return -imagined_return, (rollout, imagined_return)
@@ -550,53 +737,211 @@ def critic_objective(
     return jnp.square(preds - targets).mean()
 
 
-# ── Bundled Learner & JIT Update Steps ────────────────────────────────────────
+# ── Optimizers, Bundled Learner & JIT Update Steps ────────────────────────────
+
+
+def _make_lr_schedule(
+    lr: float,
+    decay_steps: int | None,
+    end_factor: float,
+    *,
+    step_multiplier: int = 1,
+) -> optax.Schedule | float:
+    if decay_steps is None or decay_steps <= 0:
+        return lr
+    return optax.cosine_decay_schedule(
+        lr, decay_steps * max(1, step_multiplier), end_factor
+    )
+
+
+def _scale_by_consistent_rms(rms: float = 0.2) -> optax.GradientTransformation:
+    """Match PyTorch Muon's `adjust_lr_fn='match_rms_adamw'`: `rms * sqrt(max(m, n))`."""
+
+    def init_fn(params: optax.Params) -> optax.EmptyState:
+        del params
+        return optax.EmptyState()
+
+    def update_fn(
+        updates: optax.Updates,
+        state: optax.OptState,
+        params: optax.Params | None = None,
+    ) -> tuple[optax.Updates, optax.OptState]:
+        del params
+        scaled = jax.tree.map(
+            lambda u: u * (rms * jnp.sqrt(float(max(u.shape[-2], u.shape[-1])))),
+            updates,
+        )
+        return scaled, state
+
+    return optax.GradientTransformation(init_fn, update_fn)
+
+
+def _clip_tree_global_norm(tree: nnx.State, max_norm: float) -> nnx.State:
+    g_norm = optax.global_norm(tree)
+    scale = jnp.minimum(1.0, max_norm / jnp.maximum(g_norm, 1e-12))
+    return jax.tree.map(lambda g: g * scale, tree)
+
+
+class _SplitOptimizer(nnx.Module):
+    """Muon on `_HiddenKernelParam` + Adam on all other `nnx.Param`s (or pure Adam).
+
+    Matches official `build_optimizers` + `_optimize_step`: clips gradients first
+    (global norm, optional per-submodule norm, optional element-wise clip), then
+    steps Adam and Muon cleanly without optax `MaskedNode` incompatibilities in
+    Flax NNX.
+    """
+
+    def __init__(
+        self,
+        model: nnx.Module,
+        lr: optax.Schedule | float,
+        *,
+        optimizer: Literal["muon", "adam"] = "muon",
+        b1: float = 0.9,
+        b2: float = 0.999,
+        grad_clip_norm: float | None = 1.0,
+        grad_clip_elem: float | None = None,
+        per_submodule_clip: bool = False,
+    ) -> None:
+        self.grad_clip_norm = grad_clip_norm
+        self.grad_clip_elem = grad_clip_elem
+        self.per_submodule_clip = per_submodule_clip
+
+        use_muon = (
+            optimizer == "muon"
+            and len(jax.tree.leaves(nnx.state(model, _HiddenKernelParam))) > 0
+        )
+        if use_muon:
+            self.adam_opt = nnx.Optimizer(
+                model,
+                optax.adam(lr, b1=b1, b2=b2),
+                wrt=nnx.All(nnx.Param, nnx.Not(_HiddenKernelParam)),
+            )
+            self.muon_opt: nnx.Optimizer | None = nnx.Optimizer(
+                model,
+                optax.chain(
+                    optax.contrib.scale_by_muon(
+                        ns_steps=5,
+                        beta=0.95,
+                        nesterov=True,
+                        weight_dimension_numbers=lambda p: jax.tree.map(
+                            lambda _: optax.contrib.MuonDimensionNumbers(), p
+                        ),
+                    ),
+                    _scale_by_consistent_rms(0.2),
+                    optax.scale_by_learning_rate(lr),
+                ),
+                wrt=_HiddenKernelParam,
+            )
+        else:
+            self.adam_opt = nnx.Optimizer(
+                model,
+                optax.adam(lr, b1=b1, b2=b2),
+                wrt=nnx.Param,
+            )
+            self.muon_opt = None
+
+    def update(self, model: nnx.Module, grads: nnx.State) -> None:
+        if self.grad_clip_norm is not None:
+            if self.per_submodule_clip:
+                clipped = {
+                    name: _clip_tree_global_norm(sub_grads, self.grad_clip_norm)
+                    for name, sub_grads in grads.items()
+                }
+                grads = nnx.State(clipped)
+            else:
+                grads = _clip_tree_global_norm(grads, self.grad_clip_norm)
+
+        if self.grad_clip_elem is not None:
+            limit = self.grad_clip_elem
+            grads = jax.tree.map(lambda g: jnp.clip(g, -limit, limit), grads)
+
+        if self.muon_opt is not None:
+            hidden_grads, rest_grads = nnx.split_state(grads, _HiddenKernelParam, ...)
+            self.adam_opt.update(model, rest_grads)
+            self.muon_opt.update(model, hidden_grads)
+        else:
+            self.adam_opt.update(model, grads)
 
 
 class _Learner(nnx.Module):
     """Bundles world model, actor, critic, and their optimizers for JIT updates."""
 
-    def __init__(self, cfg: SuperMimicConfig, *, seed: int) -> None:
+    def __init__(
+        self,
+        cfg: SuperMimicConfig,
+        *,
+        seed: int,
+        wm_batches_per_update: int = 10,
+    ) -> None:
         self.cfg = cfg
         self.world_model = SuperMimicWM(cfg, rngs=nnx.Rngs(seed + 1))
         self.actor = Actor(cfg, rngs=nnx.Rngs(seed + 2))
         self.critic = Critic(cfg, rngs=nnx.Rngs(seed + 3))
 
-        wm_schedule = optax.cosine_decay_schedule(
-            cfg.wm_lr, cfg.lr_decay_steps, cfg.lr_end_factor
-        )
-        actor_schedule = optax.cosine_decay_schedule(
-            cfg.actor_lr, cfg.lr_decay_steps, cfg.lr_end_factor
-        )
-        critic_schedule = optax.cosine_decay_schedule(
-            cfg.critic_lr,
-            cfg.lr_decay_steps * cfg.critic_epochs * cfg.critic_num_minibatches,
+        wm_schedule = _make_lr_schedule(
+            cfg.wm_lr,
+            cfg.lr_decay_steps,
             cfg.lr_end_factor,
+            step_multiplier=wm_batches_per_update,
+        )
+        actor_schedule = _make_lr_schedule(
+            cfg.actor_lr,
+            cfg.lr_decay_steps,
+            cfg.lr_end_factor,
+            step_multiplier=1,
+        )
+        critic_schedule = _make_lr_schedule(
+            cfg.critic_lr,
+            cfg.lr_decay_steps,
+            cfg.lr_end_factor,
+            step_multiplier=cfg.critic_epochs * cfg.critic_num_minibatches,
         )
 
-        wm_tx = optax.chain(
-            optax.clip_by_global_norm(cfg.grad_clip_norm),
-            optax.adam(wm_schedule),
+        self.wm_optimizer = _SplitOptimizer(
+            self.world_model,
+            wm_schedule,
+            optimizer=cfg.optimizer,
+            b1=0.9,
+            b2=0.999,
+            grad_clip_norm=cfg.grad_clip_norm,
+            per_submodule_clip=True,
         )
-        # from the paper: beta=(0.9, 0.95), global norm 1.0, then element-wise 0.1.
-        actor_tx = optax.chain(
-            optax.clip_by_global_norm(cfg.grad_clip_norm),
-            optax.clip(cfg.actor_grad_clip_elem),
-            optax.adam(actor_schedule, b1=0.9, b2=0.95),
+        # Official: beta=(0.9, 0.95), global norm 1.0, then element-wise 0.1.
+        self.actor_optimizer = _SplitOptimizer(
+            self.actor,
+            actor_schedule,
+            optimizer=cfg.optimizer,
+            b1=0.9,
+            b2=0.95,
+            grad_clip_norm=cfg.grad_clip_norm,
+            grad_clip_elem=cfg.actor_grad_clip_elem,
         )
-        critic_tx = optax.chain(
-            optax.clip_by_global_norm(cfg.grad_clip_norm),
-            optax.adam(critic_schedule),
+        self.critic_optimizer = _SplitOptimizer(
+            self.critic,
+            critic_schedule,
+            optimizer=cfg.optimizer,
+            b1=0.9,
+            b2=0.999,
+            grad_clip_norm=cfg.grad_clip_norm,
         )
-
-        self.wm_optimizer = nnx.Optimizer(self.world_model, wm_tx, wrt=nnx.Param)
-        self.actor_optimizer = nnx.Optimizer(self.actor, actor_tx, wrt=nnx.Param)
-        self.critic_optimizer = nnx.Optimizer(self.critic, critic_tx, wrt=nnx.Param)
 
 
 _wm_value_and_grad = nnx.value_and_grad(wm_objective, argnums=0, has_aux=True)
 _actor_value_and_grad = nnx.value_and_grad(actor_objective, argnums=0, has_aux=True)
 _critic_value_and_grad = nnx.value_and_grad(critic_objective, argnums=0)
+
+
+@nnx.jit
+def _update_normalizers_step(
+    learner: _Learner,
+    state: Float[Array, "B S"],
+    action: Float[Array, "B A"],
+    obs: Float[Array, "B O"],
+) -> None:
+    learner.world_model.update_normalizers(state, action)
+    learner.actor.update_normalizer(obs)
+    learner.critic.update_normalizer(state)
 
 
 @nnx.jit(static_argnames=("deterministic",))
@@ -668,13 +1013,17 @@ def _policy_and_critic_update_step(
     )
     learner.actor_optimizer.update(learner.actor, actor_grads)
 
-    # 2. Compute fixed GAE(lambda) targets once over the imagined trajectory (Eq. 3).
-    gae_targets = compute_gae_returns(
-        rollout.rewards,
-        rollout.term_probs,
-        rollout.values,
-        discount=cfg.discount,
-        gae_lambda=cfg.gae_lambda,
+    # 2. Compute fixed (optionally clamped) GAE(lambda) targets once (Eq. 3).
+    gae_targets = _clip_optional(
+        compute_gae_returns(
+            rollout.rewards,
+            rollout.term_probs,
+            rollout.values,
+            discount=cfg.discount,
+            gae_lambda=cfg.gae_lambda,
+        ),
+        cfg.resolved_value_min,
+        cfg.resolved_value_max,
     )
 
     # Flatten (B, H) transitions for shuffled minibatch critic epochs.
@@ -690,7 +1039,7 @@ def _policy_and_critic_update_step(
 
     @nnx.scan(in_axes=(nnx.Carry, 0), out_axes=(nnx.Carry, 0))
     def _critic_minibatch(
-        carry: tuple[Critic, nnx.Optimizer[Critic]],
+        carry: tuple[Critic, _SplitOptimizer],
         idx: Array,
     ):
         critic_mod, critic_opt = carry
@@ -707,11 +1056,19 @@ def _policy_and_critic_update_step(
         (learner.critic, learner.critic_optimizer), mb_indices
     )
 
+    lower = jnp.asarray(cfg.action_low, dtype=jnp.float32)
+    upper = jnp.asarray(cfg.action_high, dtype=jnp.float32)
+    margin = 0.02 * jnp.maximum(upper - lower, 1e-6)
+    action_sat_frac = (
+        (rollout.actions <= lower + margin) | (rollout.actions >= upper - margin)
+    ).mean()
+
     return {
         "actor/loss": actor_loss,
         "actor/imagined_return": imagined_return,
         "actor/imagined_reward_mean": rollout.rewards.mean(),
         "actor/survival_final_mean": rollout.survival_weights[:, -1].mean(),
+        "actor/action_sat_frac": action_sat_frac,
         "actor/grad_norm": optax.global_norm(actor_grads),
         "critic/loss": mb_losses.mean(),
         "critic/value_mean": rollout.values[:, :-1].mean(),
@@ -733,12 +1090,14 @@ class SuperMimicAgent:
         seed: int = 0,
         replay_capacity: int = 100_000,
         wm_batch_size: int = 256,
-        wm_batches_per_update: int = 1,
+        wm_batches_per_update: int = 10,
         policy_batch_size: int = 512,
         learning_starts: int = 1_000,
     ) -> None:
         self.config = config
-        self._learner = _Learner(config, seed=seed)
+        self._learner = _Learner(
+            config, seed=seed, wm_batches_per_update=wm_batches_per_update
+        )
         self.replay = ReplayBuffer(replay_capacity, config.window_length, seed=seed + 4)
         self.wm_batch_size = wm_batch_size
         self.wm_batches_per_update = wm_batches_per_update
@@ -829,7 +1188,7 @@ class SuperMimicAgent:
         context: Float[Array | np.ndarray, "... C"] | None = None,
         next_obs: Float[Array | np.ndarray, "... O"] | None = None,
     ) -> None:
-        """Record a single or vectorized simulator transition in the replay buffer."""
+        """Record a single or vectorized simulator transition and update input normalizers."""
         state_arr = np.atleast_2d(np.asarray(state, dtype=np.float32))
         num_envs = state_arr.shape[0]
         action_arr = np.atleast_2d(np.asarray(action, dtype=np.float32))
@@ -858,6 +1217,18 @@ class SuperMimicAgent:
             context=context_arr,
             next_obs=next_obs_arr,
         )
+        if self.config.normalize_inputs:
+            obs_arr = (
+                next_obs_arr
+                if next_obs_arr is not None
+                else state_arr[:, : self.config.resolved_obs_dim]
+            )
+            _update_normalizers_step(
+                self._learner,
+                jnp.asarray(state_arr),
+                jnp.asarray(action_arr),
+                jnp.asarray(obs_arr),
+            )
         self.env_steps += num_envs
 
     def train(self, num_updates: int = 1) -> dict[str, float | int]:
