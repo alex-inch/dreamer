@@ -1,10 +1,12 @@
 """Tests for SuperMimic's replay buffer, world model, and agent."""
 
 from pathlib import Path
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from flax import nnx
 
 from supermimic import (
@@ -413,3 +415,62 @@ def test_value_and_reward_clamping_and_unsquashed_actions() -> None:
     # Max possible return over any horizon with r <= 0.5 and V <= 5.0 is 5.0.
     assert float(imagined_return) <= 5.0 + 1e-5
     assert np.isclose(float(neg_ret), -float(imagined_return))
+
+
+@pytest.mark.parametrize("replay_device", ["cpu", "device"])
+def test_supermimic_replay_devices_and_bfloat16(
+    replay_device: Literal["cpu", "device"],
+) -> None:
+    """Both CPU and device replay buffers + bfloat16 compute train all models cleanly."""
+    cfg = SuperMimicConfig(
+        state_dim=8,
+        action_dim=3,
+        dynamics_hidden_dims=(16, 16),
+        head_hidden_dims=(16,),
+        actor_hidden_dims=(16, 16),
+        critic_hidden_dims=(16, 8),
+        window_length=3,
+        imagination_horizon=4,
+        critic_epochs=2,
+        critic_num_minibatches=2,
+        dtype="bfloat16",
+    )
+    agent = SuperMimicAgent(
+        cfg,
+        seed=5,
+        replay_capacity=32,
+        wm_batch_size=4,
+        wm_batches_per_update=2,
+        policy_batch_size=4,
+        learning_starts=4,
+        replay_device=replay_device,
+    )
+    models = (agent.world_model, agent.actor, agent.critic)
+    before = [
+        [np.asarray(x).copy() for x in jax.tree.leaves(nnx.state(m, nnx.Param))]
+        for m in models
+    ]
+
+    state = jnp.zeros((2, 8), dtype=jnp.float32)
+    for step in range(5):
+        action = agent.predict(state)
+        next_state = state + 0.1
+        agent.observe(
+            state,
+            action,
+            next_state,
+            jnp.array([0.5, -0.2], dtype=jnp.float32),
+            jnp.array([step == 3, False]),
+            jnp.array([False, step == 4]),
+        )
+        state = next_state
+
+    metrics = agent.train(num_updates=2)
+    assert metrics["updates"] == 2
+    assert metrics["wm_steps"] == 4
+    assert metrics["policy_steps"] == 2
+    assert metrics["replay_size"] == 10
+    assert all(np.isfinite(value) for value in metrics.values())
+    for old, model in zip(before, models, strict=True):
+        after = [np.asarray(x) for x in jax.tree.leaves(nnx.state(model, nnx.Param))]
+        assert any(not np.array_equal(a, b) for a, b in zip(old, after, strict=True))

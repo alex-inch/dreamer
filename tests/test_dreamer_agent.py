@@ -182,3 +182,66 @@ def test_from_mjlab_env() -> None:
     # Missing obs_key raises KeyError
     with pytest.raises(KeyError, match="missing"):
         Dreamer.from_mjlab_env(env, config=small_config(), obs_key="missing")
+
+
+@pytest.mark.parametrize("replay_device", ["cpu", "device"])
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.parametrize("observation_type", ["state", "image"])
+def test_agent_replay_devices_preserve_uint8_and_update_models(
+    replay_device: Literal["cpu", "device"],
+    dtype: Literal["float32", "bfloat16", "float16"],
+    observation_type: Literal["state", "image"],
+) -> None:
+    shape = (10,) if observation_type == "state" else (64, 64, 3)
+    agent = Dreamer(
+        shape,
+        4,
+        config=small_config(dtype, observation_type),
+        batch_size=2,
+        sequence_length=2,
+        imagination_horizon=2,
+        replay_capacity=16,
+        learning_starts=0,
+        replay_device=replay_device,
+    )
+    models = (
+        agent.world_model,
+        agent.actor,
+        agent.critic,
+        agent._learner.target_critic,
+    )
+    before = [parameters(model) for model in models]
+
+    if observation_type == "image":
+        obs = jax.numpy.full((2, *shape), 127, dtype=jax.numpy.uint8)
+    else:
+        obs = jax.numpy.zeros((2, *shape), dtype=jax.numpy.float32)
+
+    assert agent.train()["updates"] == 0
+    for step in range(3):
+        action = agent.predict(obs)
+        next_obs = obs if observation_type == "image" else obs + 0.1
+        agent.observe(
+            obs,
+            action,
+            next_obs,
+            jax.numpy.array([1.0, -0.5], dtype=jax.numpy.float32),
+            jax.numpy.array([step == 2, False]),
+            jax.numpy.array([False, step == 2]),
+        )
+        obs = next_obs
+
+    if observation_type == "image":
+        assert agent.replay.data["obs"].dtype == jax.numpy.uint8
+
+    metrics = agent.train(num_updates=2)
+    assert metrics["updates"] == 2
+    assert metrics["gradient_steps"] == 2
+    assert metrics["env_steps"] == 6
+    assert metrics["replay_size"] == 8
+    assert all(np.isfinite(value) for value in metrics.values())
+    for old, model in zip(before, models, strict=True):
+        assert any(
+            not np.array_equal(a, b)
+            for a, b in zip(old, parameters(model), strict=True)
+        )

@@ -1,11 +1,20 @@
 import numpy as np
+import pytest
 
-from dreamer.replay import ReplayBuffer
+from dreamer.replay import (
+    DeviceReplayBuffer,
+    DeviceReplaySample,
+    ReplayBuffer,
+    ReplaySample,
+)
 
 
-def test_replay_cross_episode_alignment_and_wraparound() -> None:
+@pytest.mark.parametrize("buffer_cls", [ReplayBuffer, DeviceReplayBuffer])
+def test_replay_cross_episode_alignment_and_wraparound(
+    buffer_cls: type[ReplayBuffer] | type[DeviceReplayBuffer],
+) -> None:
     """Sequences cross episode boundaries via is_first and respect per-env ring seams."""
-    buffer = ReplayBuffer(capacity=16, sequence_length=4, seed=3)
+    buffer = buffer_cls(capacity=16, sequence_length=4, seed=3)
 
     # Env 0 terminates every 2 transitions (3 stored steps per episode).
     # Env 1 truncates every 3 transitions (4 stored steps per episode).
@@ -60,7 +69,7 @@ def test_replay_cross_episode_alignment_and_wraparound() -> None:
     # Terminal states (cont == 0) appear mid-sequence as well as at the end, and only for env 0.
     assert np.any(cont_seq[:, :-1] == 0)
     assert np.any(cont_seq[:, -1] == 0)
-    np.testing.assert_array_equal(cont_seq[sample.env_indices == 1], 1.0)
+    np.testing.assert_array_equal(cont_seq[np.asarray(sample.env_indices) == 1], 1.0)
 
     # Every non-reset transition advances obs by +1 and aligns reward with obs * 0.1.
     continuing_step = ~first_seq[:, 1:]
@@ -85,9 +94,12 @@ def test_replay_cross_episode_alignment_and_wraparound() -> None:
     assert np.all(obs_deltas > 0.0)
 
 
-def test_replay_samples_short_episodes_and_refreshes_states() -> None:
+@pytest.mark.parametrize("buffer_cls", [ReplayBuffer, DeviceReplayBuffer])
+def test_replay_samples_short_episodes_and_refreshes_states(
+    buffer_cls: type[ReplayBuffer] | type[DeviceReplayBuffer],
+) -> None:
     """Episodes shorter than sequence_length are sampled and refresh aligns with positions[:, 1:]."""
-    buffer = ReplayBuffer(capacity=16, sequence_length=4, seed=7)
+    buffer = buffer_cls(capacity=16, sequence_length=4, seed=7)
 
     # Single-step episodes (1 transition -> 2 stored steps each), all shorter than sequence_length=4.
     for ep in range(4):
@@ -119,14 +131,19 @@ def test_replay_samples_short_episodes_and_refreshes_states() -> None:
     # Refresh writes states[:, :-1] into positions[:, 1:] for each sampled env.
     new_hidden = np.arange(3 * 4 * 3, dtype=np.float32).reshape(3, 4, 3)
     new_latent = np.arange(3 * 4 * 2, dtype=np.float32).reshape(3, 4, 2) + 100.0
-    buffer.refresh(sample, new_hidden, new_latent)
+    if isinstance(buffer, DeviceReplayBuffer):
+        assert isinstance(sample, DeviceReplaySample)
+        buffer.refresh(sample, new_hidden, new_latent)
+    else:
+        assert isinstance(sample, ReplaySample)
+        buffer.refresh(sample, new_hidden, new_latent)
 
     # Check the last sampled sequence (highest write precedence if positions overlap).
-    last_env = sample.env_indices[-1]
-    last_targets = sample.positions[-1, 1:]
+    last_env = int(np.asarray(sample.env_indices)[-1])
+    last_targets = np.asarray(sample.positions)[-1, 1:]
     np.testing.assert_array_equal(
-        buffer.data["hidden"][last_env, last_targets], new_hidden[-1, :-1]
+        np.asarray(buffer.data["hidden"])[last_env, last_targets], new_hidden[-1, :-1]
     )
     np.testing.assert_array_equal(
-        buffer.data["latent"][last_env, last_targets], new_latent[-1, :-1]
+        np.asarray(buffer.data["latent"])[last_env, last_targets], new_latent[-1, :-1]
     )

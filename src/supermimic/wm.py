@@ -30,7 +30,16 @@ from flax import nnx
 from jaxtyping import Array, Bool, Float
 from numpy.typing import ArrayLike
 
-from supermimic.replay import ReplayBuffer, WMWindowBatch
+from supermimic.replay import (
+    DeviceReplayBuffer,
+    DeviceReplayState,
+    ReplayBuffer,
+    WMWindowBatch,
+    sample_starts_from_state,
+    sample_windows_from_state,
+)
+
+type ReplayDevice = Literal["cpu", "device"]
 
 # ── Config & Data Containers ──────────────────────────────────────────────────
 
@@ -54,6 +63,7 @@ class SuperMimicConfig:
     learned_obs_head: bool = False  # if False, o_t is from s_t[:obs_dim]
     use_layer_norm: bool = True
     activation: Literal["elu", "silu", "gelu", "relu"] = "gelu"
+    dtype: Literal["float32", "bfloat16"] = "float32"  # compute dtype (params stay fp32)
     normalize_inputs: bool = True  # online EmpiricalNormalizer on WM/actor/critic inputs
     norm_eps: float = 1e-2  # denominator floor in (x - mean) / (std + eps)
     detach_wm_heads: bool = True  # stop-grad states into reward/term/obs heads during WM fit
@@ -100,6 +110,10 @@ class SuperMimicConfig:
     @property
     def activation_fn(self) -> Callable[[Array], Array]:
         return getattr(nnx, self.activation)
+
+    @property
+    def compute_dtype(self) -> jnp.dtype:
+        return jnp.bfloat16 if self.dtype == "bfloat16" else jnp.float32
 
     @property
     def resolved_value_min(self) -> float | None:
@@ -244,26 +258,35 @@ class _MLP(nnx.Module):
         *,
         activation_fn: Callable[[Array], Array],
         use_layer_norm: bool,
+        dtype: jnp.dtype = jnp.float32,
         rngs: nnx.Rngs,
     ) -> None:
+        self.compute_dtype = dtype
         layers: list[Callable[[Array], Array]] = []
         dim = in_dim
         for idx, width in enumerate(hidden_dims):
-            linear = nnx.Linear(dim, width, dtype=jnp.float32, rngs=rngs)
+            linear = nnx.Linear(
+                dim, width, dtype=dtype, param_dtype=jnp.float32, rngs=rngs
+            )
             if idx > 0:
                 linear.kernel = _HiddenKernelParam(linear.kernel[...])
             layers.append(linear)
             if use_layer_norm:
-                layers.append(nnx.LayerNorm(width, dtype=jnp.float32, rngs=rngs))
+                layers.append(
+                    nnx.LayerNorm(width, dtype=dtype, param_dtype=jnp.float32, rngs=rngs)
+                )
             layers.append(activation_fn)
             dim = width
-        layers.append(nnx.Linear(dim, out_dim, dtype=jnp.float32, rngs=rngs))
+        layers.append(
+            nnx.Linear(dim, out_dim, dtype=dtype, param_dtype=jnp.float32, rngs=rngs)
+        )
         self.layers = nnx.List(layers)
 
     def __call__(self, x: Float[Array, "... D"]) -> Float[Array, "... Out"]:
+        x = x.astype(self.compute_dtype)
         for layer in self.layers:
             x = layer(x)
-        return x
+        return x.astype(jnp.float32)
 
 
 def _clip_optional(
@@ -293,6 +316,7 @@ class Dynamics(nnx.Module):
             cfg.state_dim,
             activation_fn=cfg.activation_fn,
             use_layer_norm=cfg.use_layer_norm,
+            dtype=cfg.compute_dtype,
             rngs=rngs,
         )
 
@@ -336,6 +360,7 @@ class SuperMimicWM(nnx.Module):
             1,
             activation_fn=cfg.activation_fn,
             use_layer_norm=cfg.use_layer_norm,
+            dtype=cfg.compute_dtype,
             rngs=rngs,
         )
         self.term_head = _MLP(
@@ -344,6 +369,7 @@ class SuperMimicWM(nnx.Module):
             1,
             activation_fn=cfg.activation_fn,
             use_layer_norm=cfg.use_layer_norm,
+            dtype=cfg.compute_dtype,
             rngs=rngs,
         )
         self.obs_head: _MLP | None = (
@@ -517,6 +543,7 @@ class Actor(nnx.Module):
             cfg.action_dim,
             activation_fn=cfg.activation_fn,
             use_layer_norm=cfg.use_layer_norm,
+            dtype=cfg.compute_dtype,
             rngs=rngs,
         )
 
@@ -548,6 +575,7 @@ class Critic(nnx.Module):
             1,
             activation_fn=cfg.activation_fn,
             use_layer_norm=cfg.use_layer_norm,
+            dtype=cfg.compute_dtype,
             rngs=rngs,
         )
 
@@ -970,8 +998,7 @@ def _predict_step(
     return action
 
 
-@nnx.jit
-def _wm_update_step(
+def _run_wm_update(
     learner: _Learner,
     batch: WMWindowBatch,
 ) -> dict[str, Float[Array, ""]]:
@@ -987,8 +1014,7 @@ def _wm_update_step(
     }
 
 
-@nnx.jit(static_argnames=("horizon", "critic_epochs", "critic_num_minibatches"))
-def _policy_and_critic_update_step(
+def _run_policy_and_critic_update(
     learner: _Learner,
     initial_state: Float[Array, "B S"],
     context: Float[Array, "B C"],
@@ -1077,6 +1103,96 @@ def _policy_and_critic_update_step(
     }
 
 
+@nnx.jit
+def _wm_update_step(
+    learner: _Learner,
+    batch: WMWindowBatch,
+) -> dict[str, Float[Array, ""]]:
+    return _run_wm_update(learner, batch)
+
+
+@nnx.jit(static_argnames=("horizon", "critic_epochs", "critic_num_minibatches"))
+def _policy_and_critic_update_step(
+    learner: _Learner,
+    initial_state: Float[Array, "B S"],
+    context: Float[Array, "B C"],
+    key: Array,
+    *,
+    horizon: int,
+    critic_epochs: int,
+    critic_num_minibatches: int,
+) -> dict[str, Float[Array, ""]]:
+    return _run_policy_and_critic_update(
+        learner,
+        initial_state,
+        context,
+        key,
+        horizon=horizon,
+        critic_epochs=critic_epochs,
+        critic_num_minibatches=critic_num_minibatches,
+    )
+
+
+@nnx.jit(
+    static_argnames=(
+        "num_updates",
+        "wm_batches_per_update",
+        "wm_batch_size",
+        "window_length",
+        "policy_batch_size",
+        "horizon",
+        "critic_epochs",
+        "critic_num_minibatches",
+    )
+)
+def _train_updates_on_device(
+    learner: _Learner,
+    replay_state: DeviceReplayState,
+    key: Array,
+    *,
+    num_updates: int,
+    wm_batches_per_update: int,
+    wm_batch_size: int,
+    window_length: int,
+    policy_batch_size: int,
+    horizon: int,
+    critic_epochs: int,
+    critic_num_minibatches: int,
+) -> dict[str, Float[Array, ""]]:
+    """Run ``num_updates`` fused WM + policy/critic cycles directly from device replay."""
+    update_keys = jax.random.split(key, num_updates)
+
+    @nnx.scan(in_axes=(nnx.Carry, 0), out_axes=(nnx.Carry, 0))
+    def _update_cycle(learner_mod: _Learner, cycle_key: Array):
+        wm_key, start_key, policy_key = jax.random.split(cycle_key, 3)
+        wm_keys = jax.random.split(wm_key, wm_batches_per_update)
+
+        @nnx.scan(in_axes=(nnx.Carry, 0), out_axes=(nnx.Carry, 0))
+        def _wm_step(inner_learner: _Learner, batch_key: Array):
+            batch = sample_windows_from_state(
+                replay_state, wm_batch_size, window_length, batch_key
+            )
+            return inner_learner, _run_wm_update(inner_learner, batch)
+
+        learner_mod, wm_metrics_seq = _wm_step(learner_mod, wm_keys)
+        wm_metrics = jax.tree.map(jnp.mean, wm_metrics_seq)
+
+        s0, ctx = sample_starts_from_state(replay_state, policy_batch_size, start_key)
+        policy_metrics = _run_policy_and_critic_update(
+            learner_mod,
+            s0,
+            ctx,
+            policy_key,
+            horizon=horizon,
+            critic_epochs=critic_epochs,
+            critic_num_minibatches=critic_num_minibatches,
+        )
+        return learner_mod, {**wm_metrics, **policy_metrics}
+
+    _, metrics_seq = _update_cycle(learner, update_keys)
+    return jax.tree.map(jnp.mean, metrics_seq)
+
+
 # ── High-Level Agent ──────────────────────────────────────────────────────────
 
 
@@ -1093,12 +1209,17 @@ class SuperMimicAgent:
         wm_batches_per_update: int = 10,
         policy_batch_size: int = 512,
         learning_starts: int = 1_000,
+        replay_device: ReplayDevice = "device",
     ) -> None:
         self.config = config
         self._learner = _Learner(
             config, seed=seed, wm_batches_per_update=wm_batches_per_update
         )
-        self.replay = ReplayBuffer(replay_capacity, config.window_length, seed=seed + 4)
+        self.replay: ReplayBuffer | DeviceReplayBuffer = (
+            DeviceReplayBuffer(replay_capacity, config.window_length, seed=seed + 4)
+            if replay_device == "device"
+            else ReplayBuffer(replay_capacity, config.window_length, seed=seed + 4)
+        )
         self.wm_batch_size = wm_batch_size
         self.wm_batches_per_update = wm_batches_per_update
         self.policy_batch_size = policy_batch_size
@@ -1189,46 +1310,93 @@ class SuperMimicAgent:
         next_obs: Float[Array | np.ndarray, "... O"] | None = None,
     ) -> None:
         """Record a single or vectorized simulator transition and update input normalizers."""
-        state_arr = np.atleast_2d(np.asarray(state, dtype=np.float32))
-        num_envs = state_arr.shape[0]
-        action_arr = np.atleast_2d(np.asarray(action, dtype=np.float32))
-        next_state_arr = np.atleast_2d(np.asarray(next_state, dtype=np.float32))
-        reward_arr = np.broadcast_to(np.asarray(reward, dtype=np.float32), (num_envs,))
-        terminated_arr = np.broadcast_to(np.asarray(terminated, dtype=bool), (num_envs,))
-        truncated_arr = np.broadcast_to(np.asarray(truncated, dtype=bool), (num_envs,))
-        context_arr = (
-            None
-            if context is None
-            else np.atleast_2d(np.asarray(context, dtype=np.float32))
-        )
-        next_obs_arr = (
-            None
-            if next_obs is None
-            else np.atleast_2d(np.asarray(next_obs, dtype=np.float32))
-        )
-
-        self.replay.add(
-            state=state_arr,
-            action=action_arr,
-            next_state=next_state_arr,
-            reward=reward_arr,
-            terminated=terminated_arr,
-            truncated=truncated_arr,
-            context=context_arr,
-            next_obs=next_obs_arr,
-        )
-        if self.config.normalize_inputs:
-            obs_arr = (
-                next_obs_arr
-                if next_obs_arr is not None
-                else state_arr[:, : self.config.resolved_obs_dim]
+        if isinstance(self.replay, DeviceReplayBuffer):
+            state_arr = jnp.atleast_2d(jnp.asarray(state, dtype=jnp.float32))
+            num_envs = state_arr.shape[0]
+            action_arr = jnp.atleast_2d(jnp.asarray(action, dtype=jnp.float32))
+            next_state_arr = jnp.atleast_2d(jnp.asarray(next_state, dtype=jnp.float32))
+            reward_arr = jnp.broadcast_to(
+                jnp.asarray(reward, dtype=jnp.float32), (num_envs,)
             )
-            _update_normalizers_step(
-                self._learner,
-                jnp.asarray(state_arr),
-                jnp.asarray(action_arr),
-                jnp.asarray(obs_arr),
+            terminated_arr = jnp.broadcast_to(
+                jnp.asarray(terminated, dtype=jnp.bool_), (num_envs,)
             )
+            truncated_arr = jnp.broadcast_to(
+                jnp.asarray(truncated, dtype=jnp.bool_), (num_envs,)
+            )
+            context_arr = (
+                None
+                if context is None
+                else jnp.atleast_2d(jnp.asarray(context, dtype=jnp.float32))
+            )
+            next_obs_arr = (
+                None
+                if next_obs is None
+                else jnp.atleast_2d(jnp.asarray(next_obs, dtype=jnp.float32))
+            )
+            self.replay.add(
+                state=state_arr,
+                action=action_arr,
+                next_state=next_state_arr,
+                reward=reward_arr,
+                terminated=terminated_arr,
+                truncated=truncated_arr,
+                context=context_arr,
+                next_obs=next_obs_arr,
+            )
+            if self.config.normalize_inputs:
+                obs_arr = (
+                    next_obs_arr
+                    if next_obs_arr is not None
+                    else state_arr[:, : self.config.resolved_obs_dim]
+                )
+                _update_normalizers_step(self._learner, state_arr, action_arr, obs_arr)
+        else:
+            state_np = np.atleast_2d(np.asarray(state, dtype=np.float32))
+            num_envs = state_np.shape[0]
+            action_np = np.atleast_2d(np.asarray(action, dtype=np.float32))
+            next_state_np = np.atleast_2d(np.asarray(next_state, dtype=np.float32))
+            reward_np = np.broadcast_to(
+                np.asarray(reward, dtype=np.float32), (num_envs,)
+            )
+            terminated_np = np.broadcast_to(
+                np.asarray(terminated, dtype=bool), (num_envs,)
+            )
+            truncated_np = np.broadcast_to(
+                np.asarray(truncated, dtype=bool), (num_envs,)
+            )
+            context_np = (
+                None
+                if context is None
+                else np.atleast_2d(np.asarray(context, dtype=np.float32))
+            )
+            next_obs_np = (
+                None
+                if next_obs is None
+                else np.atleast_2d(np.asarray(next_obs, dtype=np.float32))
+            )
+            self.replay.add(
+                state=state_np,
+                action=action_np,
+                next_state=next_state_np,
+                reward=reward_np,
+                terminated=terminated_np,
+                truncated=truncated_np,
+                context=context_np,
+                next_obs=next_obs_np,
+            )
+            if self.config.normalize_inputs:
+                obs_np = (
+                    next_obs_np
+                    if next_obs_np is not None
+                    else state_np[:, : self.config.resolved_obs_dim]
+                )
+                _update_normalizers_step(
+                    self._learner,
+                    jnp.asarray(state_np),
+                    jnp.asarray(action_np),
+                    jnp.asarray(obs_np),
+                )
         self.env_steps += num_envs
 
     def train(self, num_updates: int = 1) -> dict[str, float | int]:
@@ -1238,34 +1406,72 @@ class SuperMimicAgent:
         k-step replay windows, then one BPTT policy + multi-epoch GAE critic update
         seeded from replay states.
         """
-        history: list[dict[str, float]] = []
-
-        if self.env_steps >= self.learning_starts and self.replay.ready:
-            for _ in range(num_updates):
-                wm_history = [
-                    self.update_world_model(
-                        self.replay.sample_windows(self.wm_batch_size)
-                    )
-                    for _ in range(self.wm_batches_per_update)
-                ]
-                wm_metrics = {
-                    name: float(np.mean([m[name] for m in wm_history]))
-                    for name in wm_history[0]
-                }
-
-                s0, ctx = self.replay.sample_starts(self.policy_batch_size)
-                policy_metrics = self.update_policy(s0, ctx)
-
-                history.append({**wm_metrics, **policy_metrics})
-                self.gradient_steps += 1
-
         result: dict[str, float | int] = {}
-        if history:
-            for name in history[0]:
-                result[name] = float(np.mean([step[name] for step in history]))
+        updates_done = 0
+
+        if (
+            num_updates > 0
+            and self.env_steps >= self.learning_starts
+            and self.replay.ready
+        ):
+            if isinstance(self.replay, DeviceReplayBuffer):
+                assert self.replay.state is not None
+                mean_metrics = _train_updates_on_device(
+                    self._learner,
+                    self.replay.state,
+                    self._next_key(),
+                    num_updates=num_updates,
+                    wm_batches_per_update=self.wm_batches_per_update,
+                    wm_batch_size=self.wm_batch_size,
+                    window_length=self.config.window_length,
+                    policy_batch_size=self.policy_batch_size,
+                    horizon=self.config.imagination_horizon,
+                    critic_epochs=self.config.critic_epochs,
+                    critic_num_minibatches=self.config.critic_num_minibatches,
+                )
+                result = {name: float(val) for name, val in mean_metrics.items()}
+                updates_done = num_updates
+                self.wm_steps += num_updates * self.wm_batches_per_update
+                self.policy_steps += num_updates
+                self.gradient_steps += num_updates
+            else:
+                raw_history: list[dict[str, Float[Array, ""]]] = []
+                for _ in range(num_updates):
+                    wm_raw = [
+                        _wm_update_step(
+                            self._learner,
+                            self.replay.sample_windows(self.wm_batch_size),
+                        )
+                        for _ in range(self.wm_batches_per_update)
+                    ]
+                    self.wm_steps += self.wm_batches_per_update
+                    wm_metrics = {
+                        name: jnp.mean(jnp.stack([m[name] for m in wm_raw]))
+                        for name in wm_raw[0]
+                    }
+
+                    s0, ctx = self.replay.sample_starts(self.policy_batch_size)
+                    policy_metrics = _policy_and_critic_update_step(
+                        self._learner,
+                        s0,
+                        ctx,
+                        self._next_key(),
+                        horizon=self.config.imagination_horizon,
+                        critic_epochs=self.config.critic_epochs,
+                        critic_num_minibatches=self.config.critic_num_minibatches,
+                    )
+                    self.policy_steps += 1
+                    self.gradient_steps += 1
+                    raw_history.append({**wm_metrics, **policy_metrics})
+
+                updates_done = len(raw_history)
+                for name in raw_history[0]:
+                    result[name] = float(
+                        jnp.mean(jnp.stack([step[name] for step in raw_history]))
+                    )
 
         result.update(
-            updates=len(history),
+            updates=updates_done,
             replay_size=len(self.replay),
             env_steps=self.env_steps,
             wm_steps=self.wm_steps,

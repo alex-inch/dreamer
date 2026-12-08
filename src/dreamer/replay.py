@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+import chex
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Bool, Float, Int, Shaped
@@ -211,3 +213,277 @@ class ReplayBuffer:
         target_idx = (sample.env_indices[:, None], sample.positions[:, 1:])
         self.data["hidden"][target_idx] = np.asarray(hidden)[:, :-1]
         self.data["latent"][target_idx] = np.asarray(latent)[:, :-1]
+
+
+@chex.dataclass
+class DeviceReplayState:
+    """On-device ring buffer state (PyTree-compatible for donated JIT updates)."""
+
+    data: dict[str, Array]
+    cursors: Int[Array, " Envs"]
+    sizes: Int[Array, " Envs"]
+
+
+@chex.dataclass
+class DeviceReplaySample:
+    """A sampled batch of sequences plus on-device indices for refreshing RSSM states."""
+
+    batch: DreamerBatch
+    initial_state: RSSMCarry
+    positions: Int[Array, "Batch Time"]
+    env_indices: Int[Array, " Batch"]
+
+
+def _write_rows(
+    data: dict[str, Array],
+    cursors: Int[Array, " Envs"],
+    rows: dict[str, Array],
+    mask: Bool[Array, " Envs"] | None = None,
+) -> dict[str, Array]:
+    env_idx = jnp.arange(cursors.shape[0], dtype=jnp.int32)
+    updated: dict[str, Array] = {}
+    for name, buf in data.items():
+        val = rows[name]
+        if mask is not None:
+            broadcast_mask = mask.reshape((mask.shape[0],) + (1,) * (val.ndim - 1))
+            val = jnp.where(broadcast_mask, val, buf[env_idx, cursors])
+        updated[name] = buf.at[env_idx, cursors].set(val)
+    return updated
+
+
+@jax.jit(donate_argnums=(0,))
+def _add_to_state(
+    state: DeviceReplayState,
+    step: dict[str, Array],
+    end_step: dict[str, Array],
+    done: Bool[Array, " Envs"],
+) -> DeviceReplayState:
+    time_capacity = state.data["obs"].shape[1]
+
+    # Pass 1: append every environment's pre-step observation.
+    data = _write_rows(state.data, state.cursors, step)
+    cursors = (state.cursors + 1) % time_capacity
+    sizes = jnp.minimum(state.sizes + 1, time_capacity)
+
+    # Pass 2: append inline episode-end observations for done environments
+    # (fixed-shape masked write avoids dynamic slicing & preserves full-ring slots).
+    data = _write_rows(data, cursors, end_step, mask=done)
+    done_inc = done.astype(jnp.int32)
+    cursors = (cursors + done_inc) % time_capacity
+    sizes = jnp.minimum(sizes + done_inc, time_capacity)
+    return DeviceReplayState(data=data, cursors=cursors, sizes=sizes)
+
+
+def sample_from_state(
+    state: DeviceReplayState,
+    batch_size: int,
+    sequence_length: int,
+    key: Array,
+) -> DeviceReplaySample:
+    """Sample a batch of contiguous length-``sequence_length`` windows on-device."""
+    time_capacity = state.data["obs"].shape[1]
+    valid_counts = jnp.maximum(0, state.sizes - sequence_length + 1)
+    cumulative_counts = jnp.cumsum(valid_counts)
+    total_valid = jnp.maximum(cumulative_counts[-1], 1)
+
+    flat_indices = jax.random.randint(
+        key, (batch_size,), 0, total_valid, dtype=jnp.int32
+    )
+    env_indices = jnp.searchsorted(cumulative_counts, flat_indices, side="right")
+    env_bases = jnp.concatenate(
+        (jnp.zeros(1, dtype=jnp.int32), cumulative_counts[:-1])
+    )
+    start_offsets = flat_indices - env_bases[env_indices]
+
+    oldest_positions = state.cursors[env_indices] - state.sizes[env_indices]
+    start_positions = (oldest_positions + start_offsets) % time_capacity
+
+    step_offsets = jnp.arange(sequence_length, dtype=jnp.int32)
+    positions = (start_positions[:, None] + step_offsets) % time_capacity
+
+    seq_idx = (env_indices[:, None], positions)
+    first_idx = (env_indices, start_positions)
+
+    batch = DreamerBatch(
+        observation=state.data["obs"][seq_idx],
+        prev_action=state.data["prev_action"][seq_idx],
+        reward=state.data["reward"][seq_idx],
+        cont=state.data["cont"][seq_idx],
+        is_first=state.data["is_first"][seq_idx],
+    )
+    initial_state = (
+        state.data["hidden"][first_idx],
+        state.data["latent"][first_idx],
+    )
+    return DeviceReplaySample(
+        batch=batch,
+        initial_state=initial_state,
+        positions=positions,
+        env_indices=env_indices,
+    )
+
+
+def refresh_state(
+    state: DeviceReplayState,
+    env_indices: Int[Array, " Batch"],
+    positions: Int[Array, "Batch Time"],
+    hidden: Float[Array, "Batch Time Hidden"],
+    latent: Float[Array, "Batch Time Latent"],
+) -> DeviceReplayState:
+    """Write updated RSSM states back into replay for ``positions[:, 1:]``."""
+    target_idx = (env_indices[:, None], positions[:, 1:])
+    data = {
+        **state.data,
+        "hidden": state.data["hidden"]
+        .at[target_idx]
+        .set(hidden[:, :-1].astype(state.data["hidden"].dtype)),
+        "latent": state.data["latent"]
+        .at[target_idx]
+        .set(latent[:, :-1].astype(state.data["latent"].dtype)),
+    }
+    return DeviceReplayState(data=data, cursors=state.cursors, sizes=state.sizes)
+
+
+_sample_from_state_jit = jax.jit(
+    sample_from_state, static_argnames=("batch_size", "sequence_length")
+)
+_refresh_state_jit = jax.jit(refresh_state, donate_argnums=(0,))
+
+
+class DeviceReplayBuffer:
+    """On-device JAX ring buffer mirroring :class:`ReplayBuffer` for GPU-resident loops.
+
+    Keeps all storage in JAX arrays on the active device and mutates them in place via
+    donated JIT buffers so ``add()``, ``sample()``, and ``refresh()`` avoid CPU copies.
+    """
+
+    def __init__(self, capacity: int, sequence_length: int, seed: int = 0) -> None:
+        self.capacity = capacity
+        self.sequence_length = sequence_length
+        self._key = jax.random.key(seed)
+
+        self.num_envs = 0
+        self.time_capacity = 0
+        self.state: DeviceReplayState | None = None
+        self._add_calls = 0
+        self._ready = False
+
+    @property
+    def data(self) -> dict[str, Array]:
+        return {} if self.state is None else self.state.data
+
+    def __len__(self) -> int:
+        if self.state is None:
+            return 0
+        return int(jnp.sum(self.state.sizes))
+
+    @property
+    def ready(self) -> bool:
+        if self._ready:
+            return True
+        if self.state is None:
+            return False
+        if (
+            self._add_calls >= self.sequence_length
+            or int(jnp.max(self.state.sizes)) >= self.sequence_length
+        ):
+            self._ready = True
+        return self._ready
+
+    def _allocate(self, sample_row: dict[str, Array]) -> None:
+        self.num_envs = sample_row["obs"].shape[0]
+        self.time_capacity = self.capacity // self.num_envs
+        if self.time_capacity < self.sequence_length:
+            raise ValueError(
+                f"Per-env capacity ({self.time_capacity}) is smaller than "
+                f"sequence_length ({self.sequence_length})."
+            )
+        self.state = DeviceReplayState(
+            data={
+                name: jnp.zeros(
+                    (self.num_envs, self.time_capacity, *value.shape[1:]),
+                    dtype=value.dtype,
+                )
+                for name, value in sample_row.items()
+            },
+            cursors=jnp.zeros(self.num_envs, dtype=jnp.int32),
+            sizes=jnp.zeros(self.num_envs, dtype=jnp.int32),
+        )
+
+    def add(
+        self,
+        *,
+        obs: Shaped[Array | np.ndarray, "Envs ..."],
+        action: Float[Array | np.ndarray, "Envs Action"],
+        next_obs: Shaped[Array | np.ndarray, "Envs ..."],
+        reward: Float[Array | np.ndarray, " Envs"],
+        terminated: Bool[Array | np.ndarray, " Envs"],
+        truncated: Bool[Array | np.ndarray, " Envs"],
+        hidden: Float[Array | np.ndarray, "Envs Hidden"],
+        latent: Float[Array | np.ndarray, "Envs Latent"],
+        post_hidden: Float[Array | np.ndarray, "Envs Hidden"],
+        post_latent: Float[Array | np.ndarray, "Envs Latent"],
+        prev_action: Float[Array | np.ndarray, "Envs Action"],
+        prev_reward: Float[Array | np.ndarray, " Envs"],
+        is_first: Bool[Array | np.ndarray, " Envs"],
+    ) -> None:
+        obs_arr = jnp.asarray(obs)
+        next_obs_arr = jnp.asarray(next_obs, dtype=obs_arr.dtype)
+        num_envs = obs_arr.shape[0]
+        is_first_arr = jnp.asarray(is_first, dtype=jnp.bool_)
+        prev_action_arr = jnp.where(
+            is_first_arr[:, None],
+            jnp.float32(0.0),
+            jnp.asarray(prev_action, dtype=jnp.float32),
+        )
+        terminated_arr = jnp.asarray(terminated, dtype=jnp.bool_)
+        truncated_arr = jnp.asarray(truncated, dtype=jnp.bool_)
+        done = terminated_arr | truncated_arr
+
+        step: dict[str, Array] = {
+            "obs": obs_arr,
+            "prev_action": prev_action_arr,
+            "reward": jnp.asarray(prev_reward, dtype=jnp.float32),
+            "cont": jnp.ones(num_envs, dtype=jnp.float32),
+            "is_first": is_first_arr,
+            "hidden": jnp.asarray(hidden),
+            "latent": jnp.asarray(latent),
+        }
+        end_step: dict[str, Array] = {
+            "obs": next_obs_arr,
+            "prev_action": jnp.asarray(action, dtype=jnp.float32),
+            "reward": jnp.asarray(reward, dtype=jnp.float32),
+            "cont": (~terminated_arr).astype(jnp.float32),
+            "is_first": jnp.zeros(num_envs, dtype=jnp.bool_),
+            "hidden": jnp.asarray(post_hidden),
+            "latent": jnp.asarray(post_latent),
+        }
+
+        if self.state is None:
+            self._allocate(step)
+        assert self.state is not None
+        self.state = _add_to_state(self.state, step, end_step, done)
+        self._add_calls += 1
+
+    def sample(self, batch_size: int) -> DeviceReplaySample:
+        if not self.ready or self.state is None:
+            raise ValueError("Replay buffer does not contain any complete sequences yet.")
+        self._key, key = jax.random.split(self._key)
+        return _sample_from_state_jit(
+            self.state, batch_size, self.sequence_length, key
+        )
+
+    def refresh(
+        self,
+        sample: DeviceReplaySample,
+        hidden: Float[Array | np.ndarray, "Batch Time Hidden"],
+        latent: Float[Array | np.ndarray, "Batch Time Latent"],
+    ) -> None:
+        assert self.state is not None
+        self.state = _refresh_state_jit(
+            self.state,
+            sample.env_indices,
+            sample.positions,
+            jnp.asarray(hidden),
+            jnp.asarray(latent),
+        )

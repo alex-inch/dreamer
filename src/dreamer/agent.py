@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Protocol, Self, SupportsFloat, cast
+from typing import Literal, Protocol, Self, SupportsFloat, cast
 
 import jax
 import jax.numpy as jnp
@@ -16,7 +16,13 @@ from numpy.typing import ArrayLike
 from typing_extensions import TypedDict
 
 from dreamer.actor_critic import Actor, Critic, ReturnScaleState
-from dreamer.replay import ReplayBuffer
+from dreamer.replay import (
+    DeviceReplayBuffer,
+    DeviceReplayState,
+    ReplayBuffer,
+    refresh_state,
+    sample_from_state,
+)
 from dreamer.training import actor_objective, critic_objective, wm_objective
 from dreamer.wm import DreamerBatch, DreamerConfig, DreamerWM
 from dreamer.wm.rssm import RSSMCarry
@@ -26,14 +32,15 @@ type Observation = (
     | Float[Array | np.ndarray, "... H W C"]
     | UInt8[Array | np.ndarray, "... H W C"]
 )
+type ReplayDevice = Literal["cpu", "device"]
 
 
 class _PolicyContext(TypedDict, closed=True):
     hidden: Float[Array, "B H"]
     latent: Float[Array, "B Z"]
-    prev_action: Float[np.ndarray, "B A"]
-    prev_reward: Float[np.ndarray, " B"]
-    is_first: Bool[np.ndarray, " B"]
+    prev_action: Float[Array, "B A"]
+    prev_reward: Float[Array, " B"]
+    is_first: Bool[Array, " B"]
 
 
 class _MjlabSpace(Protocol):
@@ -141,8 +148,7 @@ _actor_grad = nnx.value_and_grad(actor_objective, has_aux=True)
 _critic_grad = nnx.value_and_grad(critic_objective)
 
 
-@nnx.jit
-def _train_step(
+def _run_train_step(
     learner: _Learner,
     batch: DreamerBatch,
     initial_state: RSSMCarry,
@@ -209,6 +215,64 @@ def _train_step(
     return metrics, (states.hidden, states.latent_sample), return_scale_state
 
 
+@nnx.jit
+def _train_step(
+    learner: _Learner,
+    batch: DreamerBatch,
+    initial_state: RSSMCarry,
+    return_scale_state: ReturnScaleState,
+    key: Array,
+) -> tuple[
+    dict[str, Float[Array, ""]],
+    tuple[Float[Array, "B T H"], Float[Array, "B T Z"]],
+    ReturnScaleState,
+]:
+    return _run_train_step(learner, batch, initial_state, return_scale_state, key)
+
+
+@nnx.jit(
+    donate_argnums=(1,),
+    static_argnames=("batch_size", "sequence_length", "num_updates"),
+)
+def _train_steps_on_device(
+    learner: _Learner,
+    replay_state: DeviceReplayState,
+    return_scale_state: ReturnScaleState,
+    key: Array,
+    *,
+    batch_size: int,
+    sequence_length: int,
+    num_updates: int,
+) -> tuple[dict[str, Float[Array, ""]], DeviceReplayState, ReturnScaleState]:
+    """Run ``num_updates`` fused sample -> update -> refresh iterations on-device."""
+    step_keys = jax.random.split(key, num_updates)
+
+    @nnx.scan(in_axes=(nnx.Carry, 0), out_axes=(nnx.Carry, 0))
+    def _body(
+        carry: tuple[_Learner, DeviceReplayState, ReturnScaleState],
+        step_key: Array,
+    ):
+        learner_mod, buf_state, scale_state = carry
+        sample_key, train_key = jax.random.split(step_key)
+        sample = sample_from_state(buf_state, batch_size, sequence_length, sample_key)
+        metrics, (hidden, latent), scale_state = _run_train_step(
+            learner_mod,
+            sample.batch,
+            sample.initial_state,
+            scale_state,
+            train_key,
+        )
+        buf_state = refresh_state(
+            buf_state, sample.env_indices, sample.positions, hidden, latent
+        )
+        return (learner_mod, buf_state, scale_state), metrics
+
+    (_, replay_state, return_scale_state), metrics_seq = _body(
+        (learner, replay_state, return_scale_state), step_keys
+    )
+    return jax.tree.map(jnp.mean, metrics_seq), replay_state, return_scale_state
+
+
 class Dreamer:
     """Dreamer agent for state or image observations with bounded continuous actions.
 
@@ -241,6 +305,7 @@ class Dreamer:
         wm_lr: float = 1e-4,
         actor_lr: float = 4e-5,
         critic_lr: float = 1e-4,
+        replay_device: ReplayDevice = "device",
     ) -> None:
         # Resolve observation dimensions and action bounds into the model config
         self.observation_shape: tuple[int, ...] = (
@@ -269,7 +334,11 @@ class Dreamer:
         self._learner = _Learner(
             self.config, seed, wm_lr, actor_lr, critic_lr, imagination_horizon
         )
-        self.replay = ReplayBuffer(replay_capacity, sequence_length, seed + 4)
+        self.replay: ReplayBuffer | DeviceReplayBuffer = (
+            DeviceReplayBuffer(replay_capacity, sequence_length, seed + 4)
+            if replay_device == "device"
+            else ReplayBuffer(replay_capacity, sequence_length, seed + 4)
+        )
         self.batch_size = batch_size
         self.learning_starts = learning_starts
 
@@ -283,9 +352,9 @@ class Dreamer:
         self._num_envs = 0
         self._pending: _PolicyContext | None = None
         self._carry: RSSMCarry
-        self._prev_action: Float[np.ndarray, "B A"]
-        self._prev_reward: Float[np.ndarray, " B"]
-        self._next_is_first: Bool[np.ndarray, " B"]
+        self._prev_action: Float[Array, "B A"]
+        self._prev_reward: Float[Array, " B"]
+        self._next_is_first: Bool[Array, " B"]
 
     @classmethod
     def from_env(
@@ -302,6 +371,7 @@ class Dreamer:
         wm_lr: float = 1e-4,
         actor_lr: float = 4e-5,
         critic_lr: float = 1e-4,
+        replay_device: ReplayDevice = "device",
     ) -> Self:
         """Create an agent using the observation shape and action bounds of a Gym env."""
         obs_space = getattr(env, "single_observation_space", env.observation_space)
@@ -321,6 +391,7 @@ class Dreamer:
             wm_lr=wm_lr,
             actor_lr=actor_lr,
             critic_lr=critic_lr,
+            replay_device=replay_device,
         )
 
     @classmethod
@@ -341,6 +412,7 @@ class Dreamer:
         wm_lr: float = 1e-4,
         actor_lr: float = 4e-5,
         critic_lr: float = 1e-4,
+        replay_device: ReplayDevice = "device",
     ) -> Self:
         """Create an agent from an mjlab ``ManagerBasedRlEnv``.
 
@@ -389,6 +461,7 @@ class Dreamer:
             wm_lr=wm_lr,
             actor_lr=actor_lr,
             critic_lr=critic_lr,
+            replay_device=replay_device,
         )
 
     @property
@@ -411,11 +484,19 @@ class Dreamer:
         self._key, key = jax.random.split(self._key)
         return key
 
-    def _observations(
+    def _observations_jax(
+        self, obs: Observation
+    ) -> Float[Array, "B ..."] | UInt8[Array, "B ..."]:
+        arr = jnp.asarray(obs)
+        # Keep uint8 images compact in replay; cast everything else to float32
+        if arr.dtype != jnp.uint8:
+            arr = arr.astype(jnp.float32)
+        return arr.reshape((-1, *self.observation_shape))
+
+    def _observations_np(
         self, obs: Observation
     ) -> Float[np.ndarray, "B ..."] | UInt8[np.ndarray, "B ..."]:
         arr = np.asarray(obs)
-        # Keep uint8 images compact in host replay; cast everything else to float32
         if arr.dtype != np.uint8:
             arr = arr.astype(np.float32, copy=False)
         return arr.reshape((-1, *self.observation_shape))
@@ -427,9 +508,9 @@ class Dreamer:
             jnp.zeros((num_envs, cfg.wm_hidden_dim), dtype=cfg.dtype),
             jnp.zeros((num_envs, cfg.latent_dim), dtype=cfg.dtype),
         )
-        self._prev_action = np.zeros((num_envs, cfg.action_dim), dtype=np.float32)
-        self._prev_reward = np.zeros(num_envs, dtype=np.float32)
-        self._next_is_first = np.ones(num_envs, dtype=bool)
+        self._prev_action = jnp.zeros((num_envs, cfg.action_dim), dtype=jnp.float32)
+        self._prev_reward = jnp.zeros(num_envs, dtype=jnp.float32)
+        self._next_is_first = jnp.ones(num_envs, dtype=jnp.bool_)
 
     def predict(
         self,
@@ -450,20 +531,22 @@ class Dreamer:
         internally so the subsequent ``observe()`` call can store it in replay.
         """
         single = np.ndim(obs) == len(self.observation_shape)
-        observation = self._observations(obs)
+        observation = self._observations_jax(obs)
         if self._num_envs == 0:
             self._initialize(observation.shape[0])
 
-        first = self._next_is_first.copy()
+        first = self._next_is_first
         if is_first is not None:
-            first |= np.broadcast_to(np.asarray(is_first, dtype=bool), first.shape)
+            first = first | jnp.broadcast_to(
+                jnp.asarray(is_first, dtype=jnp.bool_), first.shape
+            )
 
         # Snapshot pre-step context to pair with the transition in observe()
         self._pending = {
             "hidden": self._carry[0],
             "latent": self._carry[1],
-            "prev_action": self._prev_action.copy(),
-            "prev_reward": np.where(first, np.float32(0.0), self._prev_reward),
+            "prev_action": self._prev_action,
+            "prev_reward": jnp.where(first, jnp.float32(0.0), self._prev_reward),
             "is_first": first,
         }
 
@@ -471,16 +554,16 @@ class Dreamer:
             self.world_model,
             self.actor,
             self._carry,
-            jnp.asarray(observation),
-            jnp.asarray(self._prev_action),
-            jnp.asarray(first),
+            observation,
+            self._prev_action,
+            first,
             self._next_key(),
             jnp.asarray(self.env_steps < self.learning_starts),
             deterministic=deterministic,
         )
 
-        self._prev_action = np.asarray(actions).copy()
-        self._next_is_first = np.zeros_like(first)
+        self._prev_action = actions
+        self._next_is_first = jnp.zeros_like(first)
         return actions[0] if single else actions
 
     def observe(
@@ -502,44 +585,77 @@ class Dreamer:
         envs, substitute the final observation before calling this). ``actions`` may
         differ from what ``predict()`` returned (e.g. if modified by a wrapper).
         """
-        obs = self._observations(obs)
-        next_obs = self._observations(next_obs)
-        actions = np.atleast_2d(np.asarray(actions, dtype=np.float32))
-        rewards = np.broadcast_to(
-            np.asarray(rewards, dtype=np.float32), (self._num_envs,)
-        )
-        terminated = np.broadcast_to(
-            np.asarray(terminated, dtype=bool), (self._num_envs,)
-        )
-        truncated = np.broadcast_to(
-            np.asarray(truncated, dtype=bool), (self._num_envs,)
-        )
-
         assert self._pending is not None
-        self.replay.add(
-            **self._pending,
-            obs=obs,
-            action=actions,
-            next_obs=next_obs,
-            reward=rewards,
-            terminated=terminated,
-            truncated=truncated,
-            post_hidden=self._carry[0],
-            post_latent=self._carry[1],
-        )
+        if isinstance(self.replay, DeviceReplayBuffer):
+            obs_arr = self._observations_jax(obs)
+            next_obs_arr = self._observations_jax(next_obs)
+            actions_arr = jnp.atleast_2d(jnp.asarray(actions, dtype=jnp.float32))
+            rewards_arr = jnp.broadcast_to(
+                jnp.asarray(rewards, dtype=jnp.float32), (self._num_envs,)
+            )
+            terminated_arr = jnp.broadcast_to(
+                jnp.asarray(terminated, dtype=jnp.bool_), (self._num_envs,)
+            )
+            truncated_arr = jnp.broadcast_to(
+                jnp.asarray(truncated, dtype=jnp.bool_), (self._num_envs,)
+            )
+            self.replay.add(
+                **self._pending,
+                obs=obs_arr,
+                action=actions_arr,
+                next_obs=next_obs_arr,
+                reward=rewards_arr,
+                terminated=terminated_arr,
+                truncated=truncated_arr,
+                post_hidden=self._carry[0],
+                post_latent=self._carry[1],
+            )
+            self._prev_action = actions_arr
+            self._prev_reward = rewards_arr
+            self._next_is_first = terminated_arr | truncated_arr
+        else:
+            obs_np = self._observations_np(obs)
+            next_obs_np = self._observations_np(next_obs)
+            actions_np = np.atleast_2d(np.asarray(actions, dtype=np.float32))
+            rewards_np = np.broadcast_to(
+                np.asarray(rewards, dtype=np.float32), (self._num_envs,)
+            )
+            terminated_np = np.broadcast_to(
+                np.asarray(terminated, dtype=bool), (self._num_envs,)
+            )
+            truncated_np = np.broadcast_to(
+                np.asarray(truncated, dtype=bool), (self._num_envs,)
+            )
+            self.replay.add(
+                hidden=self._pending["hidden"],
+                latent=self._pending["latent"],
+                prev_action=np.asarray(self._pending["prev_action"], dtype=np.float32),
+                prev_reward=np.asarray(self._pending["prev_reward"], dtype=np.float32),
+                is_first=np.asarray(self._pending["is_first"], dtype=bool),
+                obs=obs_np,
+                action=actions_np,
+                next_obs=next_obs_np,
+                reward=rewards_np,
+                terminated=terminated_np,
+                truncated=truncated_np,
+                post_hidden=self._carry[0],
+                post_latent=self._carry[1],
+            )
+            self._prev_action = jnp.asarray(actions_np)
+            self._prev_reward = jnp.asarray(rewards_np)
+            self._next_is_first = jnp.asarray(terminated_np | truncated_np)
 
-        self._prev_action = actions.copy()
-        self._prev_reward = rewards.copy()
-        self._next_is_first = terminated | truncated
         self._pending = None
         self.env_steps += self._num_envs
 
     def reset(self, mask: ArrayLike | None = None) -> None:
         """Flag manually reset environments so their RSSM memory clears on the next ``predict()``."""
         if self._num_envs:
-            self._next_is_first |= np.broadcast_to(
-                True if mask is None else mask, (self._num_envs,)
+            mask_arr = jnp.broadcast_to(
+                jnp.asarray(True if mask is None else mask, dtype=jnp.bool_),
+                (self._num_envs,),
             )
+            self._next_is_first = self._next_is_first | mask_arr
         self._pending = None
 
     def train(self, num_updates: int = 1) -> dict[str, float | int]:
@@ -560,29 +676,52 @@ class Dreamer:
         performed updates, plus ``updates``, ``replay_size``, ``env_steps``, and
         ``gradient_steps``.
         """
-        history: list[dict[str, float]] = []
-
-        if self.env_steps >= self.learning_starts and self.replay.ready:
-            for _ in range(num_updates):
-                sample = self.replay.sample(self.batch_size)
-                metrics, states, self._return_scale_state = _train_step(
-                    self._learner,
-                    sample.batch,
-                    sample.initial_state,
-                    self._return_scale_state,
-                    self._next_key(),
-                )
-                self.replay.refresh(sample, *states)
-                history.append({name: float(value) for name, value in metrics.items()})
-                self.gradient_steps += 1
-
         result: dict[str, float | int] = {}
-        if history:
-            for name in history[0]:
-                result[name] = float(np.mean([step[name] for step in history]))
+        updates_done = 0
+
+        if (
+            num_updates > 0
+            and self.env_steps >= self.learning_starts
+            and self.replay.ready
+        ):
+            if isinstance(self.replay, DeviceReplayBuffer):
+                assert self.replay.state is not None
+                mean_metrics, self.replay.state, self._return_scale_state = (
+                    _train_steps_on_device(
+                        self._learner,
+                        self.replay.state,
+                        self._return_scale_state,
+                        self._next_key(),
+                        batch_size=self.batch_size,
+                        sequence_length=self.replay.sequence_length,
+                        num_updates=num_updates,
+                    )
+                )
+                result = {name: float(val) for name, val in mean_metrics.items()}
+                updates_done = num_updates
+                self.gradient_steps += num_updates
+            else:
+                raw_history: list[dict[str, Float[Array, ""]]] = []
+                for _ in range(num_updates):
+                    sample = self.replay.sample(self.batch_size)
+                    metrics, states, self._return_scale_state = _train_step(
+                        self._learner,
+                        sample.batch,
+                        sample.initial_state,
+                        self._return_scale_state,
+                        self._next_key(),
+                    )
+                    self.replay.refresh(sample, *states)
+                    raw_history.append(metrics)
+                    self.gradient_steps += 1
+                updates_done = len(raw_history)
+                for name in raw_history[0]:
+                    result[name] = float(
+                        jnp.mean(jnp.stack([step[name] for step in raw_history]))
+                    )
 
         result.update(
-            updates=len(history),
+            updates=updates_done,
             replay_size=len(self.replay),
             env_steps=self.env_steps,
             gradient_steps=self.gradient_steps,
