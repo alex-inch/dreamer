@@ -254,11 +254,49 @@ def _write_rows(
 @jax.jit(donate_argnums=(0,))
 def _add_to_state(
     state: DeviceReplayState,
-    step: dict[str, Array],
-    end_step: dict[str, Array],
-    done: Bool[Array, " Envs"],
+    obs: Shaped[Array, "Envs ..."],
+    action: Float[Array, "Envs Action"],
+    next_obs: Shaped[Array, "Envs ..."],
+    reward: Float[Array, " Envs"],
+    terminated: Bool[Array, " Envs"],
+    truncated: Bool[Array, " Envs"],
+    hidden: Float[Array, "Envs Hidden"],
+    latent: Float[Array, "Envs Latent"],
+    post_hidden: Float[Array, "Envs Hidden"],
+    post_latent: Float[Array, "Envs Latent"],
+    prev_action: Float[Array, "Envs Action"],
+    prev_reward: Float[Array, " Envs"],
+    is_first: Bool[Array, " Envs"],
 ) -> DeviceReplayState:
+    num_envs = obs.shape[0]
     time_capacity = state.data["obs"].shape[1]
+    is_first_b = is_first.astype(jnp.bool_)
+    terminated_b = terminated.astype(jnp.bool_)
+    truncated_b = truncated.astype(jnp.bool_)
+    done = terminated_b | truncated_b
+
+    step: dict[str, Array] = {
+        "obs": obs,
+        "prev_action": jnp.where(
+            is_first_b[:, None],
+            jnp.float32(0.0),
+            prev_action.astype(jnp.float32),
+        ),
+        "reward": prev_reward.astype(jnp.float32),
+        "cont": jnp.ones(num_envs, dtype=jnp.float32),
+        "is_first": is_first_b,
+        "hidden": hidden.astype(state.data["hidden"].dtype),
+        "latent": latent.astype(state.data["latent"].dtype),
+    }
+    end_step: dict[str, Array] = {
+        "obs": next_obs.astype(obs.dtype),
+        "prev_action": action.astype(jnp.float32),
+        "reward": reward.astype(jnp.float32),
+        "cont": (~terminated_b).astype(jnp.float32),
+        "is_first": jnp.zeros(num_envs, dtype=jnp.bool_),
+        "hidden": post_hidden.astype(state.data["hidden"].dtype),
+        "latent": post_latent.astype(state.data["latent"].dtype),
+    }
 
     # Pass 1: append every environment's pre-step observation.
     data = _write_rows(state.data, state.cursors, step)
@@ -390,21 +428,37 @@ class DeviceReplayBuffer:
             self._ready = True
         return self._ready
 
-    def _allocate(self, sample_row: dict[str, Array]) -> None:
-        self.num_envs = sample_row["obs"].shape[0]
+    def _allocate(
+        self,
+        *,
+        obs: Array,
+        action: Array,
+        hidden: Array,
+        latent: Array,
+    ) -> None:
+        self.num_envs = obs.shape[0]
         self.time_capacity = self.capacity // self.num_envs
         if self.time_capacity < self.sequence_length:
             raise ValueError(
                 f"Per-env capacity ({self.time_capacity}) is smaller than "
                 f"sequence_length ({self.sequence_length})."
             )
+        specs: dict[str, tuple[tuple[int, ...], jnp.dtype]] = {
+            "obs": (obs.shape[1:], obs.dtype),
+            "prev_action": (action.shape[1:], jnp.dtype(jnp.float32)),
+            "reward": ((), jnp.dtype(jnp.float32)),
+            "cont": ((), jnp.dtype(jnp.float32)),
+            "is_first": ((), jnp.dtype(jnp.bool_)),
+            "hidden": (hidden.shape[1:], hidden.dtype),
+            "latent": (latent.shape[1:], latent.dtype),
+        }
         self.state = DeviceReplayState(
             data={
                 name: jnp.zeros(
-                    (self.num_envs, self.time_capacity, *value.shape[1:]),
-                    dtype=value.dtype,
+                    (self.num_envs, self.time_capacity, *shape),
+                    dtype=dtype,
                 )
-                for name, value in sample_row.items()
+                for name, (shape, dtype) in specs.items()
             },
             cursors=jnp.zeros(self.num_envs, dtype=jnp.int32),
             sizes=jnp.zeros(self.num_envs, dtype=jnp.int32),
@@ -428,41 +482,33 @@ class DeviceReplayBuffer:
         is_first: Bool[Array | np.ndarray, " Envs"],
     ) -> None:
         obs_arr = jnp.asarray(obs)
-        next_obs_arr = jnp.asarray(next_obs, dtype=obs_arr.dtype)
-        num_envs = obs_arr.shape[0]
-        is_first_arr = jnp.asarray(is_first, dtype=jnp.bool_)
-        prev_action_arr = jnp.where(
-            is_first_arr[:, None],
-            jnp.float32(0.0),
-            jnp.asarray(prev_action, dtype=jnp.float32),
-        )
-        terminated_arr = jnp.asarray(terminated, dtype=jnp.bool_)
-        truncated_arr = jnp.asarray(truncated, dtype=jnp.bool_)
-        done = terminated_arr | truncated_arr
-
-        step: dict[str, Array] = {
-            "obs": obs_arr,
-            "prev_action": prev_action_arr,
-            "reward": jnp.asarray(prev_reward, dtype=jnp.float32),
-            "cont": jnp.ones(num_envs, dtype=jnp.float32),
-            "is_first": is_first_arr,
-            "hidden": jnp.asarray(hidden),
-            "latent": jnp.asarray(latent),
-        }
-        end_step: dict[str, Array] = {
-            "obs": next_obs_arr,
-            "prev_action": jnp.asarray(action, dtype=jnp.float32),
-            "reward": jnp.asarray(reward, dtype=jnp.float32),
-            "cont": (~terminated_arr).astype(jnp.float32),
-            "is_first": jnp.zeros(num_envs, dtype=jnp.bool_),
-            "hidden": jnp.asarray(post_hidden),
-            "latent": jnp.asarray(post_latent),
-        }
-
+        action_arr = jnp.asarray(action, dtype=jnp.float32)
+        hidden_arr = jnp.asarray(hidden)
+        latent_arr = jnp.asarray(latent)
         if self.state is None:
-            self._allocate(step)
+            self._allocate(
+                obs=obs_arr,
+                action=action_arr,
+                hidden=hidden_arr,
+                latent=latent_arr,
+            )
         assert self.state is not None
-        self.state = _add_to_state(self.state, step, end_step, done)
+        self.state = _add_to_state(
+            self.state,
+            obs_arr,
+            action_arr,
+            jnp.asarray(next_obs, dtype=obs_arr.dtype),
+            jnp.asarray(reward, dtype=jnp.float32),
+            jnp.asarray(terminated, dtype=jnp.bool_),
+            jnp.asarray(truncated, dtype=jnp.bool_),
+            hidden_arr,
+            latent_arr,
+            jnp.asarray(post_hidden),
+            jnp.asarray(post_latent),
+            jnp.asarray(prev_action, dtype=jnp.float32),
+            jnp.asarray(prev_reward, dtype=jnp.float32),
+            jnp.asarray(is_first, dtype=jnp.bool_),
+        )
         self._add_calls += 1
 
     def sample(self, batch_size: int) -> DeviceReplaySample:

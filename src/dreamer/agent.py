@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Literal, Protocol, Self, SupportsFloat, cast
+from typing import Literal, Protocol, Self, SupportsFloat, cast, overload
 
 import jax
 import jax.numpy as jnp
@@ -658,7 +658,24 @@ class Dreamer:
             self._next_is_first = self._next_is_first | mask_arr
         self._pending = None
 
-    def train(self, num_updates: int = 1) -> dict[str, float | int]:
+    @overload
+    def train(
+        self, num_updates: int = 1, *, sync_metrics: Literal[True] = True
+    ) -> dict[str, float | int]: ...
+
+    @overload
+    def train(
+        self, num_updates: int = 1, *, sync_metrics: Literal[False]
+    ) -> dict[str, float | int | Array]: ...
+
+    @overload
+    def train(
+        self, num_updates: int = 1, *, sync_metrics: bool
+    ) -> dict[str, float | int | Array]: ...
+
+    def train(
+        self, num_updates: int = 1, *, sync_metrics: bool = True
+    ) -> dict[str, float | int] | dict[str, float | int | Array]:
         """Run ``num_updates`` Dreamer gradient steps from the replay buffer.
 
         Each update:
@@ -675,8 +692,12 @@ class Dreamer:
         ``sequence_length``. Returns scalar losses/grad norms averaged across the
         performed updates, plus ``updates``, ``replay_size``, ``env_steps``, and
         ``gradient_steps``.
+
+        When ``sync_metrics=False`` with an on-device replay buffer, scalar
+        metrics and ``replay_size`` remain as 0-D JAX arrays so callers can
+        defer host synchronization until logging time.
         """
-        result: dict[str, float | int] = {}
+        result: dict[str, float | int | Array] = {}
         updates_done = 0
 
         if (
@@ -697,7 +718,11 @@ class Dreamer:
                         num_updates=num_updates,
                     )
                 )
-                result = {name: float(val) for name, val in mean_metrics.items()}
+                if sync_metrics:
+                    host_metrics = jax.device_get(mean_metrics)
+                    result = {name: float(val) for name, val in host_metrics.items()}
+                else:
+                    result = dict(mean_metrics)
                 updates_done = num_updates
                 self.gradient_steps += num_updates
             else:
@@ -715,14 +740,27 @@ class Dreamer:
                     raw_history.append(metrics)
                     self.gradient_steps += 1
                 updates_done = len(raw_history)
-                for name in raw_history[0]:
-                    result[name] = float(
-                        jnp.mean(jnp.stack([step[name] for step in raw_history]))
-                    )
+                averaged = {
+                    name: jnp.mean(jnp.stack([step[name] for step in raw_history]))
+                    for name in raw_history[0]
+                }
+                if sync_metrics:
+                    host_metrics = jax.device_get(averaged)
+                    result = {name: float(val) for name, val in host_metrics.items()}
+                else:
+                    result = dict(averaged)
+
+        replay_size: int | Array
+        if not sync_metrics and isinstance(self.replay, DeviceReplayBuffer):
+            replay_size = (
+                0 if self.replay.state is None else jnp.sum(self.replay.state.sizes)
+            )
+        else:
+            replay_size = len(self.replay)
 
         result.update(
             updates=updates_done,
-            replay_size=len(self.replay),
+            replay_size=replay_size,
             env_steps=self.env_steps,
             gradient_steps=self.gradient_steps,
         )

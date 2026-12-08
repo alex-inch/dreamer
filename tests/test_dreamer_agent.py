@@ -245,3 +245,13 @@ def test_agent_replay_devices_preserve_uint8_and_update_models(
             not np.array_equal(a, b)
             for a, b in zip(old, parameters(model), strict=True)
         )
+
+    if replay_device == "device":
+        async_metrics = agent.train(num_updates=2, sync_metrics=False)
+        assert async_metrics["updates"] == 2
+        assert async_metrics["gradient_steps"] == 4
+        assert isinstance(async_metrics["replay_size"], jax.Array)
+        assert isinstance(async_metrics["world_model/loss"], jax.Array)
+        host = jax.device_get(async_metrics)
+        assert int(host["replay_size"]) == 8
+        assert all(np.isfinite(float(value)) for value in host.values())
