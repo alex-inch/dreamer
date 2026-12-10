@@ -6,6 +6,7 @@ from flax import nnx
 from jaxtyping import Array, Bool, Float, Int
 
 from dreamer.truncated_normal import TruncatedNormal
+from dreamer.z2 import Z2InvariantLinear, Z2Linear, z2_interleave_hz, z2_unpack
 
 from .wm import DreamerConfig
 
@@ -71,22 +72,27 @@ class Actor(nnx.Module):
     def __init__(self, cfg: DreamerConfig, rngs: nnx.Rngs) -> None:
         self.cfg = cfg
         input_dim = cfg.latent_dim + cfg.wm_hidden_dim
+        linear = Z2Linear if cfg.z2_equivariant else nnx.Linear
 
         self.actor_net = nnx.Sequential(
-            nnx.Linear(input_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs),
+            linear(input_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs),
             cfg.activation_fn,
-            nnx.Linear(
+            linear(
                 cfg.agent_hidden_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs
             ),
             cfg.activation_fn,
             # Preserve precision of the action distribution parameters.
-            nnx.Linear(
+            linear(
                 cfg.agent_hidden_dim, 2 * cfg.action_dim, dtype=jnp.float32, rngs=rngs
             ),
         )
 
     def __call__(self, x: Float[Array, "... Z+H"]) -> TruncatedNormal:
-        raw_mean, raw_std = jnp.split(self.actor_net(x), 2, axis=-1)
+        if self.cfg.z2_equivariant:
+            x = z2_interleave_hz(x, self.cfg.wm_hidden_dim)
+            raw_mean, raw_std = z2_unpack(self.actor_net(x), self.cfg.action_dim // 2)
+        else:
+            raw_mean, raw_std = jnp.split(self.actor_net(x), 2, axis=-1)
         lower = jnp.array(self.cfg.action_low, dtype=jnp.float32)
         upper = jnp.array(self.cfg.action_high, dtype=jnp.float32)
         midpoint = (lower + upper) / 2
@@ -183,19 +189,23 @@ class Critic(nnx.Module):
     def __init__(self, cfg: DreamerConfig, rngs: nnx.Rngs) -> None:
         self.cfg = cfg
         input_dim = cfg.latent_dim + cfg.wm_hidden_dim
+        linear = Z2Linear if cfg.z2_equivariant else nnx.Linear
+        head = Z2InvariantLinear if cfg.z2_equivariant else nnx.Linear
 
         self.critic_net = nnx.Sequential(
-            nnx.Linear(input_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs),
+            linear(input_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs),
             cfg.activation_fn,
-            nnx.Linear(
+            linear(
                 cfg.agent_hidden_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs
             ),
             cfg.activation_fn,
             # Scalar value regression needs more precision than the hidden layers.
-            nnx.Linear(cfg.agent_hidden_dim, 1, dtype=jnp.float32, rngs=rngs),
+            head(cfg.agent_hidden_dim, 1, dtype=jnp.float32, rngs=rngs),
         )
 
     def __call__(self, features: Float[Array, "... Z+H"]) -> Float[Array, "..."]:
+        if self.cfg.z2_equivariant:
+            features = z2_interleave_hz(features, self.cfg.wm_hidden_dim)
         value_pred = self.critic_net(features)
         return rearrange(value_pred, "... 1 -> ...")
 

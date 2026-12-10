@@ -8,6 +8,7 @@ from jaxtyping import Array, Float, Shaped
 
 from dreamer.preprocessing import get_bins, symexp, symlog, twohot_decode
 from dreamer.wm.rssm import RSSMOut
+from dreamer.z2 import Z2InvariantLinear, z2_interleave_hz
 
 from .config import DreamerBatch, DreamerConfig, DreamerWMLosses, DreamerWMOut
 from .losses import compute_balanced_kl, nll, twohot_loss
@@ -27,8 +28,9 @@ class DreamerWM(nnx.Module):
         self.rssm = RSSM(cfg=cfg, rngs=rngs)
 
         state_dims = cfg.wm_hidden_dim + cfg.latent_dim
-        self.continue_pred = nnx.Linear(state_dims, 1, rngs=rngs, dtype=cfg.dtype)
-        self.reward_pred = nnx.Linear(
+        head_cls = Z2InvariantLinear if cfg.z2_equivariant else nnx.Linear
+        self.continue_pred = head_cls(state_dims, 1, rngs=rngs, dtype=cfg.dtype)
+        self.reward_pred = head_cls(
             state_dims, cfg.reward_encoding_bins, rngs=rngs, dtype=cfg.dtype
         )
 
@@ -39,6 +41,8 @@ class DreamerWM(nnx.Module):
     def _predict_reward_and_continue(
         self, joint_latent: Shaped[Array, "Batch Time Latent+Hidden"]
     ) -> tuple[Shaped[Array, "B T K"], Shaped[Array, "B T"]]:
+        if self.cfg.z2_equivariant:
+            joint_latent = z2_interleave_hz(joint_latent, self.cfg.wm_hidden_dim)
         cont = self.continue_pred(joint_latent)
         reward = self.reward_pred(joint_latent)
 

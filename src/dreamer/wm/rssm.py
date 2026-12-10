@@ -9,6 +9,7 @@ from jax.lax import stop_gradient as sg
 from jaxtyping import Array, Bool, Float, Shaped
 
 from dreamer.preprocessing import symlog
+from dreamer.z2 import Z2GRUCell, Z2Linear, z2_interleave_hz, z2_pack
 
 from .config import DreamerConfig
 
@@ -37,15 +38,38 @@ class RSSM(nnx.Module):
 
         repr_in_features = cfg.embedding_dim + cfg.wm_hidden_dim
 
-        self.gru = nnx.GRUCell(
-            cfg.rnn_in_features, cfg.wm_hidden_dim, rngs=self.rngs, dtype=cfg.dtype
-        )
-        self.trans_model = nnx.Linear(
-            cfg.wm_hidden_dim, cfg.latent_dim, rngs=self.rngs, dtype=cfg.dtype
-        )
-        self.repr_model = nnx.Linear(
-            repr_in_features, cfg.latent_dim, rngs=self.rngs, dtype=cfg.dtype
-        )
+        if cfg.z2_equivariant:
+            if cfg.num_latent_dists % 2 != 0:
+                raise ValueError(
+                    f"z2_equivariant requires even num_latent_dists, got {cfg.num_latent_dists}"
+                )
+            self.gru: nnx.GRUCell | Z2GRUCell = Z2GRUCell(
+                cfg.rnn_in_features, cfg.wm_hidden_dim, rngs=self.rngs, dtype=cfg.dtype
+            )
+            self.trans_model: nnx.Linear | Z2Linear = Z2Linear(
+                cfg.wm_hidden_dim, cfg.latent_dim, rngs=self.rngs, dtype=cfg.dtype
+            )
+            self.repr_model: nnx.Linear | Z2Linear = Z2Linear(
+                repr_in_features, cfg.latent_dim, rngs=self.rngs, dtype=cfg.dtype
+            )
+        else:
+            self.gru = nnx.GRUCell(
+                cfg.rnn_in_features, cfg.wm_hidden_dim, rngs=self.rngs, dtype=cfg.dtype
+            )
+            self.trans_model = nnx.Linear(
+                cfg.wm_hidden_dim, cfg.latent_dim, rngs=self.rngs, dtype=cfg.dtype
+            )
+            self.repr_model = nnx.Linear(
+                repr_in_features, cfg.latent_dim, rngs=self.rngs, dtype=cfg.dtype
+            )
+
+    def _pack_pair(
+        self, a: Float[Array, "B Da"], b: Float[Array, "B Db"]
+    ) -> Float[Array, "B Da+Db"]:
+        if self.cfg.z2_equivariant:
+            return z2_pack(a, b)
+        out, _ = pack([a, b], "B *")
+        return out
 
     def sample(self, logits: Shaped[Array, "B N*K"]) -> Shaped[Array, "B N*K"]:
         "Given the flattened logits of a latent posterior, return"
@@ -106,11 +130,11 @@ class RSSM(nnx.Module):
         )
         prev_hidden, prev_latent = state
 
-        gru_in, _ = pack([prev_latent, prev_action], "B *")
+        gru_in = self._pack_pair(prev_latent, prev_action)
         hidden, _ = self.gru(prev_hidden, gru_in)
 
         prior = self.trans_model(hidden)
-        repr_in, _ = pack([hidden, embedding], "B *")
+        repr_in = self._pack_pair(hidden, embedding)
         posterior = self.repr_model(repr_in)
 
         latent = self.sample(posterior)
@@ -152,11 +176,11 @@ class RSSM(nnx.Module):
         # Compute the first hidden state using the image input
         initial_hidden, initial_latent = self.initialize_state(B)
         zero_action = jnp.zeros(shape=(B, self.cfg.action_dim), dtype=embedding.dtype)
-        gru_in, _ = pack([initial_latent, zero_action], "B *")
+        gru_in = self._pack_pair(initial_latent, zero_action)
         hidden, _ = self.gru(initial_hidden, gru_in)
 
         # Pass the initial hidden state to the representation model to get the posterior sample z
-        repr_in, _ = pack([hidden, embedding], "B *")
+        repr_in = self._pack_pair(hidden, embedding)
         posterior_logits = self.repr_model(repr_in)
         latent = self.sample(posterior_logits)
 
@@ -172,7 +196,7 @@ class RSSM(nnx.Module):
         h, z = rssm_state.hidden, rssm_state.latent_sample
 
         # Update hidden state
-        gru_in, _ = pack([z, action], "B *")
+        gru_in = self._pack_pair(z, action)
         h, _ = self.gru(h, gru_in)
 
         # Update and sample a new latent
@@ -193,10 +217,11 @@ class StateEncoder(nnx.Module):
     def __init__(self, cfg: DreamerConfig, *, rngs: nnx.Rngs) -> None:
         self.cfg = cfg
         assert cfg.state_dim is not None
+        linear = Z2Linear if cfg.z2_equivariant else nnx.Linear
         self.layers = nnx.Sequential(
-            nnx.Linear(cfg.state_dim, cfg.state_hidden_dim, rngs=rngs, dtype=cfg.dtype),
+            linear(cfg.state_dim, cfg.state_hidden_dim, rngs=rngs, dtype=cfg.dtype),
             cfg.activation_fn,
-            nnx.Linear(
+            linear(
                 cfg.state_hidden_dim, cfg.state_embed_dim, rngs=rngs, dtype=cfg.dtype
             ),
             cfg.activation_fn,
@@ -211,21 +236,25 @@ class StateDecoder(nnx.Module):
     """Reconstruct state values (in symlog space when configured)."""
 
     def __init__(self, cfg: DreamerConfig, *, rngs: nnx.Rngs) -> None:
+        self.cfg = cfg
         assert cfg.state_dim is not None
+        linear = Z2Linear if cfg.z2_equivariant else nnx.Linear
         self.layers = nnx.Sequential(
-            nnx.Linear(
+            linear(
                 cfg.wm_hidden_dim + cfg.latent_dim,
                 cfg.state_hidden_dim,
                 rngs=rngs,
                 dtype=cfg.dtype,
             ),
             cfg.activation_fn,
-            nnx.Linear(
+            linear(
                 cfg.state_hidden_dim, cfg.state_dim, rngs=rngs, dtype=jnp.float32
             ),
         )
 
     def __call__(self, features: Float[Array, "... H+Z"]) -> Float[Array, "... D"]:
+        if self.cfg.z2_equivariant:
+            features = z2_interleave_hz(features, self.cfg.wm_hidden_dim)
         return self.layers(features)
 
 

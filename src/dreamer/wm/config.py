@@ -34,6 +34,7 @@ class DreamerConfig:
     state_embed_dim: int = 128
     state_hidden_dim: int = 128
     symlog_states: bool = True
+    z2_equivariant: bool = False
     action_low: float | tuple[float, ...] = -1.0
     action_high: float | tuple[float, ...] = 1.0
 
