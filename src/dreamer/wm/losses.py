@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import optax
 from jaxtyping import Array, Shaped
 
-from dreamer.preprocessing import get_bins, symlog, twohot_encode
+from dreamer.preprocessing import get_bins, symexp, symlog, twohot_encode
 from dreamer.wm import DreamerConfig
 
 from .config import DreamerWMLosses
@@ -61,9 +61,8 @@ def twohot_loss(
     preds: DreamerWMOut, x: DreamerBatch, max_exp: int = 9
 ) -> Shaped[Array, ""]:
     "Compute the symexp categorical loss described in Dreamerv3."
-    B = get_bins(n_bins=preds.reward.shape[-1], max_exp=max_exp)
-    r_scaled = symlog(x.reward.astype(jnp.float32))
-    true_reward_encoded = twohot_encode(r_scaled, B=B)
+    B = symexp(get_bins(n_bins=preds.reward.shape[-1], max_exp=max_exp))
+    true_reward_encoded = twohot_encode(x.reward.astype(jnp.float32), B=B)
     reward_loss = optax.softmax_cross_entropy(preds.reward, true_reward_encoded)
     reward_loss = reward_loss.mean()
     return reward_loss

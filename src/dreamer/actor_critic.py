@@ -6,7 +6,7 @@ from einops import pack
 from flax import nnx
 from jaxtyping import Array, Bool, Float, Int
 
-from dreamer.preprocessing import get_bins, symexp, symlog, twohot_decode, twohot_encode
+from dreamer.preprocessing import get_bins, symexp, twohot_decode, twohot_encode
 from dreamer.truncated_normal import TruncatedNormal
 
 from .wm import DreamerConfig
@@ -193,7 +193,7 @@ class Critic(nnx.Module):
                 cfg.agent_hidden_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs
             ),
             cfg.activation_fn,
-            # Logits over value bins in symlog space, as in DreamerV3. Kept in float32 as
+            # Logits over symexp-spaced value bins, as in DreamerV3. Kept in float32 as
             # they get exponentiated, and zero-initialised so initial values are 0.
             nnx.Linear(
                 cfg.agent_hidden_dim,
@@ -203,11 +203,13 @@ class Critic(nnx.Module):
                 rngs=rngs,
             ),
         )
-        self.value_bins = get_bins(cfg.value_encoding_bins, cfg.value_encoding_max_exp)
+        self.value_bins = symexp(
+            get_bins(cfg.value_encoding_bins, cfg.value_encoding_max_exp)
+        )
 
     def __call__(self, features: Float[Array, "... Z+H"]) -> Float[Array, "..."]:
         probs = jax.nn.softmax(self.critic_net(features))
-        return symexp(twohot_decode(probs, self.value_bins))
+        return twohot_decode(probs, self.value_bins)
 
     def loss_fn(
         self,
@@ -217,10 +219,10 @@ class Critic(nnx.Module):
         *,
         per_step: bool = False,
     ) -> Float[Array, "..."]:
-        # Cross-entropy against twohot-encoded symlog targets, so the gradient scale
-        # doesn't grow with the size of the returns.
+        # Cross-entropy against twohot-encoded targets, so the gradient scale doesn't grow
+        # with the size of the returns.
         logits = self.critic_net(features)
-        targets_encoded = twohot_encode(symlog(targets), self.value_bins)
+        targets_encoded = twohot_encode(targets, self.value_bins)
         losses = weights * optax.softmax_cross_entropy(logits, targets_encoded)
         return losses if per_step else losses.mean()
 

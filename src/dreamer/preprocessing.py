@@ -1,6 +1,5 @@
 import jax
 import jax.numpy as jnp
-from einops import einsum
 from jaxtyping import Array, ArrayLike, Shaped
 
 
@@ -17,7 +16,8 @@ def twohot_encode(
 ) -> Shaped[Array, "... N"]:
     """The twohot encoding is a generalisation of onehot encoding which can smoothly represent any real value.
 
-    The input to this function should be in symlog space for Dreamer-style reward scaling.
+    The input should be in the same space as the bins. For Dreamer, both are raw values
+    and the bins are symexp-spaced (see DreamerV3's symexp_twohot head).
 
     B must contain at least two strictly increasing bin centres. Values outside
     the bin range are clipped to its endpoints.
@@ -39,12 +39,17 @@ def twohot_decode(
     x: Shaped[Array, "... N"],
     B: Shaped[Array, "N"],  # ruff: ignore[undefined-name]
 ) -> Shaped[Array, "..."]:
-    """Reverse process of the twohot encoding.
+    """Reverse process of the twohot encoding: the expected value of x over the bins.
 
-    If doing Dreamer-style use, may need to symexp the output for appropriate scaling.
+    B must be symmetric about zero with an odd number of bins, as from get_bins. Each
+    positive bin is weighted by the difference between its probability and that of its
+    negative twin, so a symmetric distribution decodes to exactly zero even when the
+    outer bins are huge (DreamerV3 sums the pairs for the same reason).
     """
-    # This one is easier - just return a weighted sum of the activated bins with a dot product
-    return einsum(x, B, "... i, i -> ...")
+    mid = B.size // 2
+    positive = x[..., mid + 1 :]
+    negative = x[..., :mid][..., ::-1]
+    return x[..., mid] * B[mid] + ((positive - negative) * B[mid + 1 :]).sum(-1)
 
 
 def symlog(x: ArrayLike):

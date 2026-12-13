@@ -40,18 +40,20 @@ def reward_case():
         latent_sample=jnp.zeros((1, 5, cfg.latent_dim)),
         hidden=jnp.zeros((1, 5, cfg.wm_hidden_dim)),
     )
-    # Centres [-4, -2, 0, 2, 4]: +/-1.5 split mass 3:1; +/-10 clip.
+    # Centres symexp([-4, -2, 0, 2, 4]): symexp(+/-1.5) splits its mass between the 0 and
+    # +/-symexp(2) bins in proportion to the raw distance; +/-symexp(10) clips.
+    w = symexp(1.5) / symexp(2.0)
     labels = jnp.array([[
         [1, 0, 0, 0, 0],
-        [0, 0.75, 0.25, 0, 0],
+        [0, w, 1 - w, 0, 0],
         [0, 0, 1, 0, 0],
-        [0, 0, 0.25, 0.75, 0],
+        [0, 0, 1 - w, w, 0],
         [0, 0, 0, 0, 1],
     ]])
     return cfg, batch, preds, labels
 
 
-def test_twohot_loss_applies_symlog_and_requested_limits(reward_case):
+def test_twohot_loss_uses_symexp_bins_and_requested_limits(reward_case):
     cfg, batch, preds, labels = reward_case
     expected = -(labels * jax.nn.log_softmax(preds.reward)).sum(axis=-1).mean()
     actual = twohot_loss(preds, batch, max_exp=cfg.reward_encoding_max_exp)
@@ -76,9 +78,8 @@ def test_twohot_loss_encodes_small_rewards_in_float32(reward_case, dtype):
     cfg, batch, preds, _labels = reward_case
     batch = replace(batch, reward=jnp.full(batch.reward.shape, 1e-3, dtype=dtype))
 
-    # A small positive reward lies between the zero and +2 symlog bins.
-    # Computing log(1 + reward) in bfloat16 would round the target to zero.
-    fraction = jnp.log1p(batch.reward.astype(jnp.float32)) / 2
+    # A small positive reward lies between the zero and symexp(2) bins.
+    fraction = batch.reward.astype(jnp.float32) / symexp(2.0)
     labels = jnp.zeros_like(preds.reward)
     labels = labels.at[..., 2].set(1 - fraction)
     labels = labels.at[..., 3].set(fraction)

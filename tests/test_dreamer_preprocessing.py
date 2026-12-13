@@ -85,6 +85,23 @@ def test_twohot_clips_to_endpoints(inputs):
     assert jnp.allclose(twohot_decode(encoded, B), jnp.clip(scaled, B[0], B[-1]))
 
 
+def test_twohot_decode_is_expected_value_over_symexp_bins(inputs):
+    _, B = inputs
+    B = symexp(B)
+    probs = jax.nn.softmax(jax.random.normal(jax.random.key(1), (4, B.size)))
+    assert jnp.allclose(twohot_decode(probs, B), probs @ B, rtol=1e-4)
+
+
+def test_twohot_decode_of_symmetric_distribution_is_exactly_zero(inputs):
+    # The outer symexp bins are huge, so the negative and positive halves must cancel
+    # exactly, including under jit, for a zero-initialised critic to start at 0.
+    _, B = inputs
+    B = symexp(B)
+    probs = jax.nn.softmax(jnp.zeros(B.size))
+    assert twohot_decode(probs, B) == 0
+    assert jax.jit(twohot_decode)(probs, B) == 0
+
+
 def test_symlog_symexp_roundtrip():
     # invertible mappings
     assert symexp(symlog(1)) == 1

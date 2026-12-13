@@ -32,8 +32,8 @@ class DreamerWM(nnx.Module):
             state_dims, cfg.reward_encoding_bins, rngs=rngs, dtype=cfg.dtype
         )
 
-        self.reward_bins = get_bins(
-            cfg.reward_encoding_bins, cfg.reward_encoding_max_exp
+        self.reward_bins = symexp(
+            get_bins(cfg.reward_encoding_bins, cfg.reward_encoding_max_exp)
         )
 
     def _predict_reward_and_continue(
@@ -53,8 +53,7 @@ class DreamerWM(nnx.Module):
         self, logits: Float[Array, "... R"]
     ) -> Float[Array, "..."]:
         """Takes reward logits and converts them into"""
-        rewards_symlog = twohot_decode(jax.nn.softmax(logits), self.reward_bins)
-        return symexp(rewards_symlog)
+        return twohot_decode(jax.nn.softmax(logits), self.reward_bins)
 
     def __call__(
         self, input: DreamerBatch, initial_state: tuple[Array, Array]
