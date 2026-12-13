@@ -90,12 +90,20 @@ class _Learner(nnx.Module):
         self.target_critic = nnx.clone(self.critic, arrays=True)
         self.horizon = horizon
 
-        def make_optimizer(model: nnx.Module, lr: float) -> nnx.Optimizer[nnx.Module]:
-            tx = optax.chain(optax.adaptive_grad_clip(0.3), optax.adamw(lr, eps=1e-5))
+        def make_optimizer(
+            model: nnx.Module, lr: float, *clipping: optax.GradientTransformation
+        ) -> nnx.Optimizer[nnx.Module]:
+            tx = optax.chain(
+                *clipping, optax.adaptive_grad_clip(0.3), optax.adamw(lr, eps=1e-5)
+            )
             return nnx.Optimizer(model, tx, wrt=nnx.Param)
 
         self.wm_optimizer = make_optimizer(self.world_model, wm_lr)
-        self.actor_optimizer = make_optimizer(self.actor, actor_lr)
+        # Backpropagating through imagined dynamics occasionally gives gradients orders of
+        # magnitude above normal, which adaptive clipping alone lets through.
+        self.actor_optimizer = make_optimizer(
+            self.actor, actor_lr, optax.clip_by_global_norm(cfg.actor_max_grad_norm)
+        )
         self.critic_optimizer = make_optimizer(self.critic, critic_lr)
 
 
@@ -141,6 +149,18 @@ def _predict(
         action = jnp.where(random_actions, random_action, policy_action)
 
     return carry, jnp.asarray(action, dtype=jnp.float32)
+
+
+def _reduce_metrics(
+    metrics: dict[str, Float[Array, " N"]],
+) -> dict[str, Float[Array, ""]]:
+    """Average each metric over N updates, plus the max of each gradient norm so that
+    spikes aren't averaged away."""
+    reduced = {name: values.mean() for name, values in metrics.items()}
+    for name, values in metrics.items():
+        if name.endswith("grad_norm"):
+            reduced[f"{name}_max"] = values.max()
+    return reduced
 
 
 _wm_grad = nnx.value_and_grad(wm_objective, has_aux=True)
@@ -270,7 +290,7 @@ def _train_steps_on_device(
     (_, replay_state, return_scale_state), metrics_seq = _body(
         (learner, replay_state, return_scale_state), step_keys
     )
-    return jax.tree.map(jnp.mean, metrics_seq), replay_state, return_scale_state
+    return _reduce_metrics(metrics_seq), replay_state, return_scale_state
 
 
 class Dreamer:
@@ -690,8 +710,8 @@ class Dreamer:
         No updates are performed until ``env_steps >= learning_starts`` and the
         replay buffer contains at least one complete sequence of length
         ``sequence_length``. Returns scalar losses/grad norms averaged across the
-        performed updates, plus ``updates``, ``replay_size``, ``env_steps``, and
-        ``gradient_steps``.
+        performed updates, the max of each grad norm (``*/grad_norm_max``), plus
+        ``updates``, ``replay_size``, ``env_steps``, and ``gradient_steps``.
 
         When ``sync_metrics=False`` with an on-device replay buffer, scalar
         metrics and ``replay_size`` remain as 0-D JAX arrays so callers can
@@ -740,10 +760,10 @@ class Dreamer:
                     raw_history.append(metrics)
                     self.gradient_steps += 1
                 updates_done = len(raw_history)
-                averaged = {
-                    name: jnp.mean(jnp.stack([step[name] for step in raw_history]))
+                averaged = _reduce_metrics({
+                    name: jnp.stack([step[name] for step in raw_history])
                     for name in raw_history[0]
-                }
+                })
                 if sync_metrics:
                     host_metrics = jax.device_get(averaged)
                     result = {name: float(val) for name, val in host_metrics.items()}

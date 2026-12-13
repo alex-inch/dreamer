@@ -26,8 +26,11 @@ class DreamerConfig:
     discount: float = 0.997
     reward_encoding_bins: int = 127
     reward_encoding_max_exp: int = 9
+    value_encoding_bins: int = 255
+    value_encoding_max_exp: int = 20
     actor_grad: Literal["dynamics", "reinforce"] = "dynamics"
     actor_entropy_weight: float = 1e-4
+    actor_max_grad_norm: float = 1.0
     return_scale_decay: float = 0.99
     dtype: Literal["bfloat16", "float32", "float16"] = "float32"
     state_dim: int | None = None

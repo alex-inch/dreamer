@@ -1,6 +1,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import optax
 import pytest
 from flax import nnx
 
@@ -169,9 +170,26 @@ def test_diagnostic_loss_contributions_average_to_training_losses():
     average, targets, weights = Actor.loss_fn(cfg, rewards, continues, values, distribution)
     contributions, _, _ = Actor.loss_fn(cfg, rewards, continues, values, distribution, per_step=True)
     np.testing.assert_allclose(contributions.loss.mean(), average.loss, rtol=1e-6)
-    critic_average = Critic.loss_fn(values[:, :-1], targets, weights)
-    critic_contributions = Critic.loss_fn(values[:, :-1], targets, weights, per_step=True)
+    critic = Critic(cfg, nnx.Rngs(1))
+    features = jnp.ones((2, 3, 8))
+    critic_average = critic.loss_fn(features, targets, weights)
+    critic_contributions = critic.loss_fn(features, targets, weights, per_step=True)
     np.testing.assert_allclose(critic_contributions.mean(), critic_average, rtol=1e-6)
+
+
+def test_critic_starts_at_zero_and_gradient_scale_is_independent_of_return_scale():
+    cfg = DreamerConfig(wm_hidden_dim=4, num_latent_dists=2, num_latent_classes=2, agent_hidden_dim=8)
+    critic = Critic(cfg, nnx.Rngs(1))
+    features = jax.random.normal(jax.random.key(0), (2, 3, 8))
+    weights = jnp.ones((2, 3))
+    np.testing.assert_allclose(critic(features), 0.0, atol=1e-5)
+
+    def grad_norm(target):
+        grads = nnx.grad(lambda c: c.loss_fn(features, jnp.full((2, 3), target), weights))(critic)
+        return optax.global_norm(grads)
+
+    # Twohot cross-entropy gradients are bounded, unlike MSE's which grow with the target.
+    assert grad_norm(1000.0) < 2 * grad_norm(10.0)
 
 
 @pytest.mark.parametrize("lam", [0.0, 1.0])
@@ -243,7 +261,7 @@ def test_terminal_start_cont_masks_weights_gradients_and_return_scale():
 
     zero_weights = compute_step_weights(continues, discount=0.9, start_cont=all_terminal)
     critic_grads = nnx.grad(
-        lambda c: Critic.loss_fn(c(features), rewards, zero_weights)
+        lambda c: c.loss_fn(features, rewards, zero_weights)
     )(critic)
     for leaf in jax.tree.leaves(critic_grads):
         np.testing.assert_array_equal(leaf, 0.0)

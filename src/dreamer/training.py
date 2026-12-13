@@ -92,5 +92,4 @@ def critic_objective(
     targets: Float[Array, "B T"],
     weights: Float[Array, "B T"],
 ) -> Float[Array, ""]:
-    values = critic(features)
-    return critic.loss_fn(values, targets, weights)
+    return critic.loss_fn(features, targets, weights)
