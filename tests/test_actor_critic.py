@@ -192,6 +192,67 @@ def test_critic_starts_at_zero_and_gradient_scale_is_independent_of_return_scale
     assert grad_norm(1000.0) < 2 * grad_norm(10.0)
 
 
+@pytest.mark.parametrize("critic_type", ["twohot", "symlog_mse", "mse"])
+def test_critic_modes_and_slow_regularizer(critic_type):
+    base_cfg = DreamerConfig(
+        wm_hidden_dim=4,
+        num_latent_dists=2,
+        num_latent_classes=2,
+        agent_hidden_dim=8,
+        critic_type=critic_type,
+        critic_slow_reg_weight=0.0,
+    )
+    reg_cfg = DreamerConfig(
+        wm_hidden_dim=4,
+        num_latent_dists=2,
+        num_latent_classes=2,
+        agent_hidden_dim=8,
+        critic_type=critic_type,
+        critic_slow_reg_weight=1.0,
+    )
+    critic = Critic(base_cfg, nnx.Rngs(1))
+    reg_critic = Critic(reg_cfg, nnx.Rngs(1))
+    features = jax.random.normal(jax.random.key(0), (2, 3, 8))
+    targets = jnp.full((2, 3), 100.0)
+    slow_targets = jnp.full((2, 3), 50.0)
+    weights = jnp.ones((2, 3))
+
+    vals = critic(features)
+    assert vals.shape == (2, 3)
+    assert vals.dtype == jnp.float32
+    if critic_type in ("twohot", "symlog_mse"):
+        np.testing.assert_allclose(vals, 0.0, atol=1e-5)
+
+    base_loss = critic.loss_fn(features, targets, weights, slow_targets=slow_targets)
+    slow_only_loss = critic.loss_fn(features, slow_targets, weights)
+    reg_loss = reg_critic.loss_fn(features, targets, weights, slow_targets=slow_targets)
+    np.testing.assert_allclose(reg_loss, base_loss + slow_only_loss, rtol=1e-5)
+
+    # Check gradients are finite and symlog_mse keeps gradient scale logarithmic in target.
+    grads = nnx.grad(
+        lambda c: c.loss_fn(features, targets, weights, slow_targets=slow_targets)
+    )(reg_critic)
+    assert all(np.isfinite(x).all() for x in jax.tree.leaves(grads))
+    if critic_type == "symlog_mse":
+        gn_10 = optax.global_norm(
+            nnx.grad(lambda c: c.loss_fn(features, jnp.full((2, 3), 10.0), weights))(
+                critic
+            )
+        )
+        gn_1000 = optax.global_norm(
+            nnx.grad(lambda c: c.loss_fn(features, jnp.full((2, 3), 1000.0), weights))(
+                critic
+            )
+        )
+        assert gn_1000 < 4 * gn_10
+
+
+def test_critic_invalid_type_raises():
+    cfg = DreamerConfig(critic_type="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="critic_type"):
+        Critic(cfg, nnx.Rngs(0))
+
+
 @pytest.mark.parametrize("lam", [0.0, 1.0])
 def test_td_lambda_scan_matches_reference_at_lambda_endpoints(lam):
     cfg = DreamerConfig(discount=0.8, td_lambda=lam)

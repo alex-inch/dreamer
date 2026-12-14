@@ -6,7 +6,7 @@ from einops import pack
 from flax import nnx
 from jaxtyping import Array, Bool, Float, Int
 
-from dreamer.preprocessing import get_bins, symexp, twohot_decode, twohot_encode
+from dreamer.preprocessing import get_bins, symexp, symlog, twohot_decode, twohot_encode
 from dreamer.truncated_normal import TruncatedNormal
 
 from .wm import DreamerConfig
@@ -183,8 +183,17 @@ class Actor(nnx.Module):
 
 class Critic(nnx.Module):
     def __init__(self, cfg: DreamerConfig, rngs: nnx.Rngs) -> None:
+        if cfg.critic_type not in ("twohot", "symlog_mse", "mse"):
+            raise ValueError(f"Unknown critic_type: {cfg.critic_type!r}")
         self.cfg = cfg
         input_dim = cfg.latent_dim + cfg.wm_hidden_dim
+        out_dim = cfg.value_encoding_bins if cfg.critic_type == "twohot" else 1
+        # Zero-init the head for twohot and symlog_mse so initial decoded values are 0.
+        head_kwargs = (
+            {"kernel_init": nnx.initializers.zeros_init()}
+            if cfg.critic_type in ("twohot", "symlog_mse")
+            else {}
+        )
 
         self.critic_net = nnx.Sequential(
             nnx.Linear(input_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs),
@@ -193,14 +202,13 @@ class Critic(nnx.Module):
                 cfg.agent_hidden_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs
             ),
             cfg.activation_fn,
-            # Logits over symexp-spaced value bins, as in DreamerV3. Kept in float32 as
-            # they get exponentiated, and zero-initialised so initial values are 0.
+            # Keep output head in float32 for precision (exp / scalar value regression).
             nnx.Linear(
                 cfg.agent_hidden_dim,
-                cfg.value_encoding_bins,
+                out_dim,
                 dtype=jnp.float32,
-                kernel_init=nnx.initializers.zeros_init(),
                 rngs=rngs,
+                **head_kwargs,
             ),
         )
         self.value_bins = symexp(
@@ -208,8 +216,13 @@ class Critic(nnx.Module):
         )
 
     def __call__(self, features: Float[Array, "... Z+H"]) -> Float[Array, "..."]:
-        probs = jax.nn.softmax(self.critic_net(features))
-        return twohot_decode(probs, self.value_bins)
+        out = self.critic_net(features)
+        if self.cfg.critic_type == "twohot":
+            probs = jax.nn.softmax(out)
+            return twohot_decode(probs, self.value_bins)
+        if self.cfg.critic_type == "symlog_mse":
+            return symexp(jnp.clip(out[..., 0], -20.0, 20.0))
+        return out[..., 0]
 
     def loss_fn(
         self,
@@ -217,13 +230,40 @@ class Critic(nnx.Module):
         targets: Float[Array, "B T"],
         weights: Float[Array, "B T"],
         *,
+        slow_targets: Float[Array, "B T"] | None = None,
         per_step: bool = False,
     ) -> Float[Array, "..."]:
-        # Cross-entropy against twohot-encoded targets, so the gradient scale doesn't grow
-        # with the size of the returns.
-        logits = self.critic_net(features)
-        targets_encoded = twohot_encode(targets, self.value_bins)
-        losses = weights * optax.softmax_cross_entropy(logits, targets_encoded)
+        out = self.critic_net(features)
+        if self.cfg.critic_type == "twohot":
+            # Cross-entropy against twohot-encoded targets, plus optional DreamerV3
+            # slow-critic regularisation toward the EMA target critic's values.
+            losses = optax.softmax_cross_entropy(
+                out, twohot_encode(targets, self.value_bins)
+            )
+            if slow_targets is not None and self.cfg.critic_slow_reg_weight > 0.0:
+                losses = losses + (
+                    self.cfg.critic_slow_reg_weight
+                    * optax.softmax_cross_entropy(
+                        out, twohot_encode(slow_targets, self.value_bins)
+                    )
+                )
+        elif self.cfg.critic_type == "symlog_mse":
+            pred = out[..., 0]
+            losses = 0.5 * (pred - symlog(targets)) ** 2
+            if slow_targets is not None and self.cfg.critic_slow_reg_weight > 0.0:
+                losses = losses + (
+                    self.cfg.critic_slow_reg_weight
+                    * 0.5
+                    * (pred - symlog(slow_targets)) ** 2
+                )
+        else:
+            pred = out[..., 0]
+            losses = (pred - targets) ** 2
+            if slow_targets is not None and self.cfg.critic_slow_reg_weight > 0.0:
+                losses = losses + (
+                    self.cfg.critic_slow_reg_weight * (pred - slow_targets) ** 2
+                )
+        losses = weights * losses
         return losses if per_step else losses.mean()
 
 

@@ -16,7 +16,12 @@ from dreamer.wm import DreamerBatch, DreamerWM
 from dreamer.wm.config import DreamerWMLosses
 from dreamer.wm.rssm import RSSMCarry, RSSMOut
 
-type CriticData = tuple[Float[Array, "B T D"], Float[Array, "B T"], Float[Array, "B T"]]
+type CriticData = tuple[
+    Float[Array, "B T D"],
+    Float[Array, "B T"],
+    Float[Array, "B T"],
+    Float[Array, "B T"],
+]
 
 
 def wm_objective(
@@ -81,7 +86,12 @@ def actor_objective(
         start_cont=start_cont,
     )
     # Split out the data for the critic to use in its loss function (targets stay unscaled).
-    critic_data = (sg(rollout.state.joint_latent[:, :-1]), sg(td_return), weights)
+    critic_data = (
+        sg(rollout.state.joint_latent[:, :-1]),
+        sg(td_return),
+        weights,
+        sg(rollout.value[:, :-1]),
+    )
     # which contains all the terms for posterity
     return losses.loss, (losses, critic_data, return_scale_state, return_scale)
 
@@ -91,5 +101,6 @@ def critic_objective(
     features: Float[Array, "B T D"],
     targets: Float[Array, "B T"],
     weights: Float[Array, "B T"],
+    slow_targets: Float[Array, "B T"] | None = None,
 ) -> Float[Array, ""]:
-    return critic.loss_fn(features, targets, weights)
+    return critic.loss_fn(features, targets, weights, slow_targets=slow_targets)

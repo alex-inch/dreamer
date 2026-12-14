@@ -124,7 +124,7 @@ def test_training_losses_update_only_their_own_module(dtype):
     return_scale_state = ReturnScaleState.init()
     (
         loss,
-        (_, (features, targets, weights), next_scale_state, return_scale),
+        (_, (features, targets, weights, slow_targets), next_scale_state, return_scale),
     ), grads = actor_value_and_grad(
         actor,
         critic,
@@ -152,7 +152,7 @@ def test_training_losses_update_only_their_own_module(dtype):
         np.testing.assert_array_equal(before, after)
 
     actor_after = parameters(actor)
-    loss, grads = critic_value_and_grad(critic, features, targets, weights)
+    loss, grads = critic_value_and_grad(critic, features, targets, weights, slow_targets)
     assert np.isfinite(loss)
     assert loss.dtype == jnp.float32
     assert set(grads) == {"critic_net"}

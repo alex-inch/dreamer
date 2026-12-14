@@ -26,6 +26,8 @@ class DreamerConfig:
     discount: float = 0.997
     reward_encoding_bins: int = 127
     reward_encoding_max_exp: int = 9
+    critic_type: Literal["twohot", "symlog_mse", "mse"] = "twohot"
+    critic_slow_reg_weight: float = 0.0
     value_encoding_bins: int = 255
     value_encoding_max_exp: int = 20
     actor_grad: Literal["dynamics", "reinforce"] = "dynamics"
