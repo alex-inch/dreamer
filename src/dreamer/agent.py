@@ -106,6 +106,13 @@ class _Learner(nnx.Module):
         )
         self.critic_optimizer = make_optimizer(self.critic, critic_lr)
 
+        # Keep modules in eval() mode at rest so predict() and frozen calls in training
+        # use running statistics (BatchNorm), and scan carries keep a fixed GraphDef.
+        self.world_model.eval()
+        self.actor.eval()
+        self.critic.eval()
+        self.target_critic.eval()
+
 
 def _prepare_observation(obs: Array) -> Float[Array, "..."]:
     """Convert raw uint8 images to [-0.5, 0.5] float32 on-device; pass floats through."""
@@ -181,18 +188,21 @@ def _run_train_step(
 ]:
     # World model update (normalise uint8 images on-device)
     batch = replace(batch, observation=_prepare_observation(batch.observation))
+    learner.world_model.train()
     (wm_loss, (losses, states)), wm_grads = _wm_grad(
         learner.world_model, batch, initial_state
     )
+    learner.world_model.eval()
     learner.wm_optimizer.update(learner.world_model, wm_grads)
 
-    # Actor update via imagination rollouts.
+    # Actor update via imagination rollouts (world_model & target_critic stay in eval()).
     # Sequences can span episode boundaries, so terminal states (cont == 0)
     # are masked out via start_cont rather than slicing off the final step.
     starts = replace(states, posterior=None)
     starts = jax.tree.map(lambda x: x.reshape((-1,) + x.shape[2:]), starts)
     start_cont = batch.cont.reshape(-1)
 
+    learner.actor.train()
     (actor_loss, (_, critic_data, return_scale_state, return_scale)), actor_grads = (
         _actor_grad(
             learner.actor,
@@ -205,10 +215,13 @@ def _run_train_step(
             start_cont,
         )
     )
+    learner.actor.eval()
     learner.actor_optimizer.update(learner.actor, actor_grads)
 
     # Critic update and slow EMA update of the target critic
+    learner.critic.train()
     critic_loss, critic_grads = _critic_grad(learner.critic, *critic_data)
+    learner.critic.eval()
     learner.critic_optimizer.update(learner.critic, critic_grads)
     nnx.update(
         learner.target_critic,
@@ -218,6 +231,10 @@ def _run_train_step(
             0.02,
         ),
     )
+    # Sync BatchNorm running stats (if any) from critic -> target_critic.
+    critic_batch_stats = nnx.state(learner.critic, nnx.BatchStat)
+    if jax.tree.leaves(critic_batch_stats):
+        nnx.update(learner.target_critic, critic_batch_stats)
 
     metrics = {
         "world_model/loss": wm_loss,

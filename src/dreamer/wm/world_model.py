@@ -6,6 +6,7 @@ from einops import rearrange
 from flax import nnx
 from jaxtyping import Array, Float, Shaped
 
+from dreamer.norm import make_norm
 from dreamer.preprocessing import get_bins, symexp, symlog, twohot_decode
 from dreamer.wm.rssm import RSSMOut
 
@@ -27,6 +28,13 @@ class DreamerWM(nnx.Module):
         self.rssm = RSSM(cfg=cfg, rngs=rngs)
 
         state_dims = cfg.wm_hidden_dim + cfg.latent_dim
+        self.joint_latent_norm = make_norm(
+            cfg.norm,
+            state_dims,
+            num_groups=cfg.norm_groups,
+            dtype=cfg.dtype,
+            rngs=rngs,
+        )
         self.continue_pred = nnx.Linear(state_dims, 1, rngs=rngs, dtype=cfg.dtype)
         self.reward_pred = nnx.Linear(
             state_dims, cfg.reward_encoding_bins, rngs=rngs, dtype=cfg.dtype
@@ -39,6 +47,8 @@ class DreamerWM(nnx.Module):
     def _predict_reward_and_continue(
         self, joint_latent: Shaped[Array, "Batch Time Latent+Hidden"]
     ) -> tuple[Shaped[Array, "B T K"], Shaped[Array, "B T"]]:
+        if self.joint_latent_norm is not None:
+            joint_latent = self.joint_latent_norm(joint_latent)
         cont = self.continue_pred(joint_latent)
         reward = self.reward_pred(joint_latent)
 

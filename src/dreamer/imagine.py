@@ -49,7 +49,12 @@ def _imagination_step_body(
     return next_state, output
 
 
-@nnx.scan(in_axes=(None, None, None, nnx.Carry, 0), out_axes=(nnx.Carry, 1))
+_BATCH_STAT_CARRY = nnx.StateAxes({nnx.BatchStat: nnx.Carry, ...: None})
+
+
+@nnx.scan(
+    in_axes=(None, _BATCH_STAT_CARRY, None, nnx.Carry, 0), out_axes=(nnx.Carry, 1)
+)
 def imagination_step(
     wm: DreamerWM, actor: Actor, critic: Critic, state: RSSMOut, key: Array
 ) -> tuple[RSSMOut, ImaginationTrajectory]:
@@ -58,7 +63,9 @@ def imagination_step(
     )
 
 
-@nnx.scan(in_axes=(None, None, None, nnx.Carry, 0), out_axes=(nnx.Carry, 1))
+@nnx.scan(
+    in_axes=(None, _BATCH_STAT_CARRY, None, nnx.Carry, 0), out_axes=(nnx.Carry, 1)
+)
 def _detached_imagination_step(
     wm: DreamerWM, actor: Actor, critic: Critic, state: RSSMOut, key: Array
 ) -> tuple[RSSMOut, ImaginationTrajectory]:

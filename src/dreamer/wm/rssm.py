@@ -8,11 +8,17 @@ from flax import nnx
 from jax.lax import stop_gradient as sg
 from jaxtyping import Array, Bool, Float, Shaped
 
+from dreamer.norm import make_norm
 from dreamer.preprocessing import symlog
 
 from .config import DreamerConfig
 
 type RSSMCarry = tuple[Float[Array, "B H"], Float[Array, "B Z"]]
+_BATCH_STAT_CARRY = nnx.StateAxes({nnx.BatchStat: nnx.Carry, ...: None})
+
+
+def _compact_layers(*layers: Any) -> nnx.Sequential:
+    return nnx.Sequential(*(layer for layer in layers if layer is not None))
 
 
 @chex.dataclass
@@ -39,6 +45,27 @@ class RSSM(nnx.Module):
 
         self.gru = nnx.GRUCell(
             cfg.rnn_in_features, cfg.wm_hidden_dim, rngs=self.rngs, dtype=cfg.dtype
+        )
+        self.gru_in_norm = make_norm(
+            cfg.norm,
+            cfg.rnn_in_features,
+            num_groups=cfg.norm_groups,
+            dtype=cfg.dtype,
+            rngs=self.rngs,
+        )
+        self.hidden_norm = make_norm(
+            cfg.norm,
+            cfg.wm_hidden_dim,
+            num_groups=cfg.norm_groups,
+            dtype=cfg.dtype,
+            rngs=self.rngs,
+        )
+        self.repr_in_norm = make_norm(
+            cfg.norm,
+            repr_in_features,
+            num_groups=cfg.norm_groups,
+            dtype=cfg.dtype,
+            rngs=self.rngs,
         )
         self.trans_model = nnx.Linear(
             cfg.wm_hidden_dim, cfg.latent_dim, rngs=self.rngs, dtype=cfg.dtype
@@ -77,8 +104,9 @@ class RSSM(nnx.Module):
 
         return (hidden, latent)
 
-    # This scan order expects batch-major inputs
-    @nnx.scan(in_axes=(None, nnx.Carry, 1), out_axes=(nnx.Carry, 1))
+    # This scan order expects batch-major inputs. Carry BatchNorm stats through scan
+    # so running averages update during training unrolls while Params stay invariant.
+    @nnx.scan(in_axes=(_BATCH_STAT_CARRY, nnx.Carry, 1), out_axes=(nnx.Carry, 1))
     def unroll(
         self,
         state: RSSMCarry,
@@ -107,10 +135,16 @@ class RSSM(nnx.Module):
         prev_hidden, prev_latent = state
 
         gru_in, _ = pack([prev_latent, prev_action], "B *")
+        if self.gru_in_norm is not None:
+            gru_in = self.gru_in_norm(gru_in)
         hidden, _ = self.gru(prev_hidden, gru_in)
+        if self.hidden_norm is not None:
+            hidden = self.hidden_norm(hidden)
 
         prior = self.trans_model(hidden)
         repr_in, _ = pack([hidden, embedding], "B *")
+        if self.repr_in_norm is not None:
+            repr_in = self.repr_in_norm(repr_in)
         posterior = self.repr_model(repr_in)
 
         latent = self.sample(posterior)
@@ -153,10 +187,16 @@ class RSSM(nnx.Module):
         initial_hidden, initial_latent = self.initialize_state(B)
         zero_action = jnp.zeros(shape=(B, self.cfg.action_dim), dtype=embedding.dtype)
         gru_in, _ = pack([initial_latent, zero_action], "B *")
+        if self.gru_in_norm is not None:
+            gru_in = self.gru_in_norm(gru_in)
         hidden, _ = self.gru(initial_hidden, gru_in)
+        if self.hidden_norm is not None:
+            hidden = self.hidden_norm(hidden)
 
         # Pass the initial hidden state to the representation model to get the posterior sample z
         repr_in, _ = pack([hidden, embedding], "B *")
+        if self.repr_in_norm is not None:
+            repr_in = self.repr_in_norm(repr_in)
         posterior_logits = self.repr_model(repr_in)
         latent = self.sample(posterior_logits)
 
@@ -173,7 +213,11 @@ class RSSM(nnx.Module):
 
         # Update hidden state
         gru_in, _ = pack([z, action], "B *")
+        if self.gru_in_norm is not None:
+            gru_in = self.gru_in_norm(gru_in)
         h, _ = self.gru(h, gru_in)
+        if self.hidden_norm is not None:
+            h = self.hidden_norm(h)
 
         # Update and sample a new latent
         prior = self.trans_model(h)
@@ -193,11 +237,25 @@ class StateEncoder(nnx.Module):
     def __init__(self, cfg: DreamerConfig, *, rngs: nnx.Rngs) -> None:
         self.cfg = cfg
         assert cfg.state_dim is not None
-        self.layers = nnx.Sequential(
+        self.layers = _compact_layers(
             nnx.Linear(cfg.state_dim, cfg.state_hidden_dim, rngs=rngs, dtype=cfg.dtype),
+            make_norm(
+                cfg.norm,
+                cfg.state_hidden_dim,
+                num_groups=cfg.norm_groups,
+                dtype=cfg.dtype,
+                rngs=rngs,
+            ),
             cfg.activation_fn,
             nnx.Linear(
                 cfg.state_hidden_dim, cfg.state_embed_dim, rngs=rngs, dtype=cfg.dtype
+            ),
+            make_norm(
+                cfg.norm,
+                cfg.state_embed_dim,
+                num_groups=cfg.norm_groups,
+                dtype=cfg.dtype,
+                rngs=rngs,
             ),
             cfg.activation_fn,
         )
@@ -212,12 +270,19 @@ class StateDecoder(nnx.Module):
 
     def __init__(self, cfg: DreamerConfig, *, rngs: nnx.Rngs) -> None:
         assert cfg.state_dim is not None
-        self.layers = nnx.Sequential(
+        self.layers = _compact_layers(
             nnx.Linear(
                 cfg.wm_hidden_dim + cfg.latent_dim,
                 cfg.state_hidden_dim,
                 rngs=rngs,
                 dtype=cfg.dtype,
+            ),
+            make_norm(
+                cfg.norm,
+                cfg.state_hidden_dim,
+                num_groups=cfg.norm_groups,
+                dtype=cfg.dtype,
+                rngs=rngs,
             ),
             cfg.activation_fn,
             nnx.Linear(
@@ -238,14 +303,18 @@ class Encoder(nnx.Module):
         # fmt: off
         # ruff: ignore[unnecessary-collection-call]
         conv_params: dict[str, Any] = dict(kernel_size=(4, 4), strides=2, padding="VALID", rngs=rngs, dtype=cfg.dtype)
-        self.layers= nnx.Sequential(
+        norm = lambda c: make_norm(cfg.norm, c, num_groups=cfg.norm_groups, dtype=cfg.dtype, rngs=rngs, spatial=True)
+        self.layers = _compact_layers(
             nnx.Conv(in_features=cfg.img_channels, out_features=48,  **conv_params),  # 31 x 31
+            norm(48),
             cfg.activation_fn,
             nnx.Conv(in_features=48,  out_features=96,  **conv_params),  # 14 x 14
+            norm(96),
             cfg.activation_fn,
             nnx.Conv(in_features=96,  out_features=192, **conv_params),  #  6 x 6
+            norm(192),
             cfg.activation_fn,
-            nnx.Conv(in_features=192, out_features=384, **conv_params)   #  2 x 2
+            nnx.Conv(in_features=192, out_features=384, **conv_params),  #  2 x 2
         )
         # fmt: on
 
@@ -267,14 +336,21 @@ class Decoder(nnx.Module):
         conv_params: dict[str, Any] = dict(
             strides=2, padding="VALID", rngs=rngs, dtype=cfg.dtype
         )
-        self.layers = nnx.Sequential(
+        norm = lambda c, sp=True: make_norm(
+            cfg.norm, c, num_groups=cfg.norm_groups, dtype=cfg.dtype, rngs=rngs, spatial=sp
+        )
+        self.layers = _compact_layers(
             nnx.Linear(in_feat, 384, rngs=rngs, dtype=cfg.dtype),  # 1x1
+            norm(384, False),
             cfg.activation_fn,
             nnx.ConvTranspose(384, 192, kernel_size=(5, 5), **conv_params),  # 5x5
+            norm(192),
             cfg.activation_fn,
             nnx.ConvTranspose(192, 96, kernel_size=(5, 5), **conv_params),  # 13x13
+            norm(96),
             cfg.activation_fn,
             nnx.ConvTranspose(96, 48, kernel_size=(6, 6), **conv_params),  # 30x30
+            norm(48),
             cfg.activation_fn,
             nnx.ConvTranspose(
                 48, cfg.img_channels, kernel_size=(6, 6), **conv_params

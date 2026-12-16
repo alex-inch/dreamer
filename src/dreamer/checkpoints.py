@@ -49,4 +49,5 @@ def load_checkpoint(directory: str | Path):
 
     for name, model in models.items():
         nnx.update(model, restored[name])
+        model.eval()
     return models, metadata

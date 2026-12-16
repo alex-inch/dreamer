@@ -6,6 +6,7 @@ from einops import pack
 from flax import nnx
 from jaxtyping import Array, Bool, Float, Int
 
+from dreamer.norm import make_norm
 from dreamer.preprocessing import get_bins, symexp, symlog, twohot_decode, twohot_encode
 from dreamer.truncated_normal import TruncatedNormal
 
@@ -73,18 +74,38 @@ class Actor(nnx.Module):
     def __init__(self, cfg: DreamerConfig, rngs: nnx.Rngs) -> None:
         self.cfg = cfg
         input_dim = cfg.latent_dim + cfg.wm_hidden_dim
+        norm = lambda d: make_norm(
+            cfg.norm, d, num_groups=cfg.norm_groups, dtype=cfg.dtype, rngs=rngs
+        )
 
         self.actor_net = nnx.Sequential(
-            nnx.Linear(input_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs),
-            cfg.activation_fn,
-            nnx.Linear(
-                cfg.agent_hidden_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs
-            ),
-            cfg.activation_fn,
-            # Preserve precision of the action distribution parameters.
-            nnx.Linear(
-                cfg.agent_hidden_dim, 2 * cfg.action_dim, dtype=jnp.float32, rngs=rngs
-            ),
+            *(
+                layer
+                for layer in (
+                    norm(input_dim),
+                    nnx.Linear(
+                        input_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs
+                    ),
+                    norm(cfg.agent_hidden_dim),
+                    cfg.activation_fn,
+                    nnx.Linear(
+                        cfg.agent_hidden_dim,
+                        cfg.agent_hidden_dim,
+                        dtype=cfg.dtype,
+                        rngs=rngs,
+                    ),
+                    norm(cfg.agent_hidden_dim),
+                    cfg.activation_fn,
+                    # Preserve precision of the action distribution parameters.
+                    nnx.Linear(
+                        cfg.agent_hidden_dim,
+                        2 * cfg.action_dim,
+                        dtype=jnp.float32,
+                        rngs=rngs,
+                    ),
+                )
+                if layer is not None
+            )
         )
 
     def __call__(self, x: Float[Array, "... Z+H"]) -> TruncatedNormal:
@@ -195,21 +216,38 @@ class Critic(nnx.Module):
             else {}
         )
 
+        norm = lambda d: make_norm(
+            cfg.norm, d, num_groups=cfg.norm_groups, dtype=cfg.dtype, rngs=rngs
+        )
         self.critic_net = nnx.Sequential(
-            nnx.Linear(input_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs),
-            cfg.activation_fn,
-            nnx.Linear(
-                cfg.agent_hidden_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs
-            ),
-            cfg.activation_fn,
-            # Keep output head in float32 for precision (exp / scalar value regression).
-            nnx.Linear(
-                cfg.agent_hidden_dim,
-                out_dim,
-                dtype=jnp.float32,
-                rngs=rngs,
-                **head_kwargs,
-            ),
+            *(
+                layer
+                for layer in (
+                    norm(input_dim),
+                    nnx.Linear(
+                        input_dim, cfg.agent_hidden_dim, dtype=cfg.dtype, rngs=rngs
+                    ),
+                    norm(cfg.agent_hidden_dim),
+                    cfg.activation_fn,
+                    nnx.Linear(
+                        cfg.agent_hidden_dim,
+                        cfg.agent_hidden_dim,
+                        dtype=cfg.dtype,
+                        rngs=rngs,
+                    ),
+                    norm(cfg.agent_hidden_dim),
+                    cfg.activation_fn,
+                    # Keep output head in float32 for precision (exp / scalar value regression).
+                    nnx.Linear(
+                        cfg.agent_hidden_dim,
+                        out_dim,
+                        dtype=jnp.float32,
+                        rngs=rngs,
+                        **head_kwargs,
+                    ),
+                )
+                if layer is not None
+            )
         )
         self.value_bins = symexp(
             get_bins(cfg.value_encoding_bins, cfg.value_encoding_max_exp)

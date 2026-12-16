@@ -19,6 +19,8 @@ class DreamerConfig:
     img_width: int = 64
     img_channels: int = 3
     activation: Literal["elu", "relu", "gelu"] = "elu"
+    norm: Literal["none", "layernorm", "batchnorm", "groupnorm"] = "none"
+    norm_groups: int = 8
     kl_alpha: float = 0.8
     kl_beta: float = 0.1
     td_lambda: float = 0.95
