@@ -37,7 +37,6 @@ class DreamerConfig:
     critic_slow_reg_weight: float = 0.0
     value_encoding_bins: int = 255
     value_encoding_max_exp: int = 20
-    actor_critic_obs_skip: bool = False
     actor_grad: Literal["dynamics", "reinforce"] = "dynamics"
     actor_entropy_weight: float = 1e-4
     actor_entropy_min_weight: float = 0.0

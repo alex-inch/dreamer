@@ -56,7 +56,6 @@ def actor_objective(
     horizon: int,
     key: Array,
     start_cont: Float[Array, " B"] | None = None,
-    initial_obs: Float[Array, "B D"] | None = None,
     entropy_decay_steps: int = 0,
     entropy_decay_start_step: int = 0,
 ) -> tuple[
@@ -87,7 +86,6 @@ def actor_objective(
         horizon=horizon,
         key=key,
         stop_action_grad=actor.cfg.actor_grad == "reinforce",
-        initial_obs=sg(initial_obs) if initial_obs is not None else None,
     )
     td_return = compute_td_lambda_returns(actor.cfg, rewards, conts, rollout.value)
     return_scale_state, return_scale = update_return_scale(
@@ -109,7 +107,7 @@ def actor_objective(
     )
     # Split out the data for the critic to use in its loss function (targets stay unscaled).
     critic_data = (
-        sg(rollout.features[:, :-1]),
+        sg(rollout.state.joint_latent[:, :-1]),
         sg(td_return),
         weights,
         sg(rollout.value[:, :-1]),

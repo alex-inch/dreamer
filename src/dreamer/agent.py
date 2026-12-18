@@ -162,8 +162,7 @@ def _predict(
     deterministic: bool,
 ) -> tuple[RSSMCarry, Float[Array, "B A"]]:
     # Encode the observation and advance the recurrent RSSM state by one step
-    obs_prepared = _prepare_observation(observation)
-    embedding = world_model.encoder(obs_prepared)
+    embedding = world_model.encoder(_prepare_observation(observation))
     deterministic_latent = deterministic and world_model.cfg.eval_deterministic_latent
     carry, _ = world_model.rssm.unroll(
         carry,
@@ -171,10 +170,6 @@ def _predict(
         deterministic=deterministic_latent,
     )
     features = jnp.concatenate(carry, axis=-1)
-    if actor.cfg.actor_critic_obs_skip:
-        features = jnp.concatenate(
-            [features, obs_prepared.astype(features.dtype)], axis=-1
-        )
     dist = actor(features)
 
     # Select either the deterministic mean or a sampled/warmup-random action
@@ -234,11 +229,6 @@ def _run_train_step(
     starts = replace(states, posterior=None)
     starts = jax.tree.map(lambda x: x.reshape((-1,) + x.shape[2:]), starts)
     start_cont = batch.cont.reshape(-1)
-    initial_obs = (
-        batch.observation.astype(jnp.float32).reshape((-1, batch.observation.shape[-1]))
-        if learner.actor.cfg.actor_critic_obs_skip
-        else None
-    )
 
     learner.actor.train()
     (actor_loss, (_, critic_data, return_scale_state, return_scale)), actor_grads = (
@@ -251,7 +241,6 @@ def _run_train_step(
             learner.horizon,
             key,
             start_cont,
-            initial_obs,
             learner.entropy_decay_steps,
             learner.entropy_decay_start_step,
         )

@@ -121,7 +121,6 @@ def test_all_improvements_end_to_end_train_and_checkpoint(
         kl_free_nats=1.0,
         latent_unimix=0.01,
         eval_deterministic_latent=True,
-        actor_critic_obs_skip=True,
         actor_min_std=0.02,
         actor_max_std=1.0,
         actor_entropy_weight=3e-4,
@@ -182,7 +181,7 @@ def test_all_improvements_end_to_end_train_and_checkpoint(
     )
     models, meta = load_checkpoint(ckpt_dir)
     assert meta["step"] == 3
-    assert models["actor"].cfg.actor_critic_obs_skip is True
+    assert models["actor"].cfg.eval_deterministic_latent is True
     assert models["world_model"].cfg.wm_head_layers == 2
 
     # Verify legacy checkpoint metadata (without new keys) still loads cleanly.
@@ -207,7 +206,6 @@ def test_all_improvements_end_to_end_train_and_checkpoint(
         "eval_deterministic_latent",
         "wm_head_layers",
         "wm_head_hidden_dim",
-        "actor_critic_obs_skip",
         "actor_entropy_min_weight",
         "actor_min_std",
         "actor_max_std",
@@ -215,4 +213,4 @@ def test_all_improvements_end_to_end_train_and_checkpoint(
         meta_json["model_config"].pop(new_key, None)
     meta_path.write_text(json.dumps(meta_json))
     restored, _ = load_checkpoint(legacy_dir)
-    assert restored["actor"].cfg.actor_critic_obs_skip is False
+    assert restored["actor"].cfg.eval_deterministic_latent is False

@@ -70,21 +70,10 @@ class ActorLoss:
         return self.reward_loss + self.entropy_loss
 
 
-def _agent_input_dim(cfg: DreamerConfig) -> int:
-    base = cfg.latent_dim + cfg.wm_hidden_dim
-    if not cfg.actor_critic_obs_skip:
-        return base
-    if cfg.observation_type != "state" or cfg.state_dim is None:
-        raise ValueError(
-            "actor_critic_obs_skip requires observation_type='state' and a known state_dim."
-        )
-    return base + cfg.state_dim
-
-
 class Actor(nnx.Module):
     def __init__(self, cfg: DreamerConfig, rngs: nnx.Rngs) -> None:
         self.cfg = cfg
-        input_dim = _agent_input_dim(cfg)
+        input_dim = cfg.latent_dim + cfg.wm_hidden_dim
         norm = lambda d: make_norm(
             cfg.norm, d, num_groups=cfg.norm_groups, dtype=cfg.dtype, rngs=rngs
         )
@@ -223,7 +212,7 @@ class Critic(nnx.Module):
         if cfg.critic_type not in ("twohot", "symlog_mse", "mse"):
             raise ValueError(f"Unknown critic_type: {cfg.critic_type!r}")
         self.cfg = cfg
-        input_dim = _agent_input_dim(cfg)
+        input_dim = cfg.latent_dim + cfg.wm_hidden_dim
         out_dim = cfg.value_encoding_bins if cfg.critic_type == "twohot" else 1
         # Zero-init the head for twohot and symlog_mse so initial decoded values are 0.
         head_kwargs = (

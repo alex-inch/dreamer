@@ -99,15 +99,6 @@ class DreamerWM(nnx.Module):
         """Takes reward logits and converts them into"""
         return twohot_decode(jax.nn.softmax(logits), self.reward_bins)
 
-    def decode_state(
-        self, joint_latent: Shaped[Array, "... Latent+Hidden"]
-    ) -> Float[Array, "... D"]:
-        """Decode a state vector from joint latent in raw (un-symlogged) space."""
-        pred = self.decoder(joint_latent).astype(jnp.float32)
-        if self.cfg.symlog_states:
-            return symexp(jnp.clip(pred, -20.0, 20.0))
-        return pred
-
     def __call__(
         self, input: DreamerBatch, initial_state: tuple[Array, Array]
     ) -> DreamerWMOut:
