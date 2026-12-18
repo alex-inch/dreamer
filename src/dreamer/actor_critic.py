@@ -70,10 +70,21 @@ class ActorLoss:
         return self.reward_loss + self.entropy_loss
 
 
+def _agent_input_dim(cfg: DreamerConfig) -> int:
+    base = cfg.latent_dim + cfg.wm_hidden_dim
+    if not cfg.actor_critic_obs_skip:
+        return base
+    if cfg.observation_type != "state" or cfg.state_dim is None:
+        raise ValueError(
+            "actor_critic_obs_skip requires observation_type='state' and a known state_dim."
+        )
+    return base + cfg.state_dim
+
+
 class Actor(nnx.Module):
     def __init__(self, cfg: DreamerConfig, rngs: nnx.Rngs) -> None:
         self.cfg = cfg
-        input_dim = cfg.latent_dim + cfg.wm_hidden_dim
+        input_dim = _agent_input_dim(cfg)
         norm = lambda d: make_norm(
             cfg.norm, d, num_groups=cfg.norm_groups, dtype=cfg.dtype, rngs=rngs
         )
@@ -117,7 +128,10 @@ class Actor(nnx.Module):
 
         # Bound the parameters in normalized coordinates, then rescale.
         mean = midpoint + half_range * jnp.tanh(raw_mean)
-        std = half_range * (2 * jax.nn.sigmoid(raw_std / 2) + 0.1)
+        std_span = self.cfg.actor_max_std - self.cfg.actor_min_std
+        std = half_range * (
+            std_span * jax.nn.sigmoid(raw_std / 2) + self.cfg.actor_min_std
+        )
         # Batch the bounds so the imagination scan stacks all distribution parameters consistently.
         return TruncatedNormal(
             mean,
@@ -137,6 +151,7 @@ class Actor(nnx.Module):
         values: Float[Array, "Batch Time"] | None = None,
         return_scale: Float[Array, ""] | float = 1.0,
         start_cont: Float[Array, " Batch"] | None = None,
+        entropy_weight: Float[Array, ""] | float | None = None,
         per_step: bool = False,
     ) -> tuple[ActorLoss, Float[Array, "Batch Time"]]:
         # The actor *maximises* the return, so we return the negative value,
@@ -156,7 +171,8 @@ class Actor(nnx.Module):
             reward_loss = -(weights * log_probs * advantage)
         else:
             raise ValueError(f"Unknown actor_grad mode: {cfg.actor_grad!r}")
-        entropy_loss = -cfg.actor_entropy_weight * (weights * action_dists.entropy())
+        ent_w = cfg.actor_entropy_weight if entropy_weight is None else entropy_weight
+        entropy_loss = -ent_w * (weights * action_dists.entropy())
         if not per_step:
             reward_loss = reward_loss.mean()
             entropy_loss = entropy_loss.mean()
@@ -207,7 +223,7 @@ class Critic(nnx.Module):
         if cfg.critic_type not in ("twohot", "symlog_mse", "mse"):
             raise ValueError(f"Unknown critic_type: {cfg.critic_type!r}")
         self.cfg = cfg
-        input_dim = cfg.latent_dim + cfg.wm_hidden_dim
+        input_dim = _agent_input_dim(cfg)
         out_dim = cfg.value_encoding_bins if cfg.critic_type == "twohot" else 1
         # Zero-init the head for twohot and symlog_mse so initial decoded values are 0.
         head_kwargs = (

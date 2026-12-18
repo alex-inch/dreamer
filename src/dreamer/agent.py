@@ -83,18 +83,43 @@ class _Learner(nnx.Module):
         actor_lr: float,
         critic_lr: float,
         horizon: int,
+        *,
+        lr_decay_steps: int = 0,
+        lr_decay_start_step: int = 0,
+        lr_min_frac: float = 0.1,
+        entropy_decay_steps: int = 0,
+        entropy_decay_start_step: int = 0,
     ) -> None:
         self.world_model = DreamerWM(cfg, rngs=nnx.Rngs(seed + 1))
         self.actor = Actor(cfg, rngs=nnx.Rngs(seed + 2))
         self.critic = Critic(cfg, rngs=nnx.Rngs(seed + 3))
         self.target_critic = nnx.clone(self.critic, arrays=True)
         self.horizon = horizon
+        self.entropy_decay_steps = entropy_decay_steps
+        self.entropy_decay_start_step = entropy_decay_start_step
 
         def make_optimizer(
             model: nnx.Module, lr: float, *clipping: optax.GradientTransformation
         ) -> nnx.Optimizer[nnx.Module]:
+            if lr_decay_steps > 0:
+                decay_len = max(1, lr_decay_steps - lr_decay_start_step)
+                cosine = optax.cosine_decay_schedule(
+                    init_value=lr, decay_steps=decay_len, alpha=lr_min_frac
+                )
+                lr_schedule: float | optax.Schedule = (
+                    optax.join_schedules(
+                        [optax.constant_schedule(lr), cosine],
+                        boundaries=[lr_decay_start_step],
+                    )
+                    if lr_decay_start_step > 0
+                    else cosine
+                )
+            else:
+                lr_schedule = lr
             tx = optax.chain(
-                *clipping, optax.adaptive_grad_clip(0.3), optax.adamw(lr, eps=1e-5)
+                *clipping,
+                optax.adaptive_grad_clip(0.3),
+                optax.adamw(lr_schedule, eps=1e-5),
             )
             return nnx.Optimizer(model, tx, wrt=nnx.Param)
 
@@ -137,11 +162,19 @@ def _predict(
     deterministic: bool,
 ) -> tuple[RSSMCarry, Float[Array, "B A"]]:
     # Encode the observation and advance the recurrent RSSM state by one step
-    embedding = world_model.encoder(_prepare_observation(observation))
+    obs_prepared = _prepare_observation(observation)
+    embedding = world_model.encoder(obs_prepared)
+    deterministic_latent = deterministic and world_model.cfg.eval_deterministic_latent
     carry, _ = world_model.rssm.unroll(
-        carry, (embedding[:, None], prev_action[:, None], is_first[:, None])
+        carry,
+        (embedding[:, None], prev_action[:, None], is_first[:, None]),
+        deterministic=deterministic_latent,
     )
     features = jnp.concatenate(carry, axis=-1)
+    if actor.cfg.actor_critic_obs_skip:
+        features = jnp.concatenate(
+            [features, obs_prepared.astype(features.dtype)], axis=-1
+        )
     dist = actor(features)
 
     # Select either the deterministic mean or a sampled/warmup-random action
@@ -201,6 +234,11 @@ def _run_train_step(
     starts = replace(states, posterior=None)
     starts = jax.tree.map(lambda x: x.reshape((-1,) + x.shape[2:]), starts)
     start_cont = batch.cont.reshape(-1)
+    initial_obs = (
+        batch.observation.astype(jnp.float32).reshape((-1, batch.observation.shape[-1]))
+        if learner.actor.cfg.actor_critic_obs_skip
+        else None
+    )
 
     learner.actor.train()
     (actor_loss, (_, critic_data, return_scale_state, return_scale)), actor_grads = (
@@ -213,6 +251,9 @@ def _run_train_step(
             learner.horizon,
             key,
             start_cont,
+            initial_obs,
+            learner.entropy_decay_steps,
+            learner.entropy_decay_start_step,
         )
     )
     learner.actor.eval()
@@ -342,6 +383,11 @@ class Dreamer:
         wm_lr: float = 1e-4,
         actor_lr: float = 4e-5,
         critic_lr: float = 1e-4,
+        lr_decay_steps: int = 0,
+        lr_decay_start_step: int = 0,
+        lr_min_frac: float = 0.1,
+        entropy_decay_steps: int = 0,
+        entropy_decay_start_step: int = 0,
         replay_device: ReplayDevice = "device",
     ) -> None:
         # Resolve observation dimensions and action bounds into the model config
@@ -369,7 +415,17 @@ class Dreamer:
 
         # Networks, optimisers, and replay buffer
         self._learner = _Learner(
-            self.config, seed, wm_lr, actor_lr, critic_lr, imagination_horizon
+            self.config,
+            seed,
+            wm_lr,
+            actor_lr,
+            critic_lr,
+            imagination_horizon,
+            lr_decay_steps=lr_decay_steps,
+            lr_decay_start_step=lr_decay_start_step,
+            lr_min_frac=lr_min_frac,
+            entropy_decay_steps=entropy_decay_steps,
+            entropy_decay_start_step=entropy_decay_start_step,
         )
         self.replay: ReplayBuffer | DeviceReplayBuffer = (
             DeviceReplayBuffer(replay_capacity, sequence_length, seed + 4)
@@ -408,6 +464,11 @@ class Dreamer:
         wm_lr: float = 1e-4,
         actor_lr: float = 4e-5,
         critic_lr: float = 1e-4,
+        lr_decay_steps: int = 0,
+        lr_decay_start_step: int = 0,
+        lr_min_frac: float = 0.1,
+        entropy_decay_steps: int = 0,
+        entropy_decay_start_step: int = 0,
         replay_device: ReplayDevice = "device",
     ) -> Self:
         """Create an agent using the observation shape and action bounds of a Gym env."""
@@ -428,6 +489,11 @@ class Dreamer:
             wm_lr=wm_lr,
             actor_lr=actor_lr,
             critic_lr=critic_lr,
+            lr_decay_steps=lr_decay_steps,
+            lr_decay_start_step=lr_decay_start_step,
+            lr_min_frac=lr_min_frac,
+            entropy_decay_steps=entropy_decay_steps,
+            entropy_decay_start_step=entropy_decay_start_step,
             replay_device=replay_device,
         )
 
@@ -449,6 +515,11 @@ class Dreamer:
         wm_lr: float = 1e-4,
         actor_lr: float = 4e-5,
         critic_lr: float = 1e-4,
+        lr_decay_steps: int = 0,
+        lr_decay_start_step: int = 0,
+        lr_min_frac: float = 0.1,
+        entropy_decay_steps: int = 0,
+        entropy_decay_start_step: int = 0,
         replay_device: ReplayDevice = "device",
     ) -> Self:
         """Create an agent from an mjlab ``ManagerBasedRlEnv``.
@@ -498,6 +569,11 @@ class Dreamer:
             wm_lr=wm_lr,
             actor_lr=actor_lr,
             critic_lr=critic_lr,
+            lr_decay_steps=lr_decay_steps,
+            lr_decay_start_step=lr_decay_start_step,
+            lr_min_frac=lr_min_frac,
+            entropy_decay_steps=entropy_decay_steps,
+            entropy_decay_start_step=entropy_decay_start_step,
             replay_device=replay_device,
         )
 

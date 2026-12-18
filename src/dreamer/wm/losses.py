@@ -40,20 +40,25 @@ def _compute_kl(
 
 
 def compute_balanced_kl(
-    posterior: Shaped[Array, "B T N K"], prior: Shaped[Array, "B T N K"], alpha: float
+    posterior: Shaped[Array, "B T N K"],
+    prior: Shaped[Array, "B T N K"],
+    alpha: float,
+    free_nats: float = 0.0,
 ) -> Shaped[Array, ""]:
-    """Compute the 'balanced KL' described in DreamerV2. If alpha is 1, all the
-    gradient will flow to the prior network, and none to the posterior. Vice-versa for alpha of 0"""
+    """Compute the 'balanced KL' described in DreamerV2/V3. If alpha is 1, all the
+    gradient will flow to the prior network, and none to the posterior. Vice-versa for alpha of 0.
+    When ``free_nats > 0``, each per-timestep dynamics/representation KL sum is floored at
+    ``free_nats`` (DreamerV3 free bits)."""
     sg = jax.lax.stop_gradient
 
-    # fmt: off
-    kl =        alpha  * _compute_kl(sg(posterior),    prior) \
-         + (1 - alpha) * _compute_kl(   posterior , sg(prior))
-    # fmt : on
-
-    # Sum the KL over each of the N distributions
-    kl = kl.sum(axis=-1)
-    # Then average over the batch/time dims
+    # Sum the KL over each of the N categorical distributions -> [B, T]
+    kl_dyn = _compute_kl(sg(posterior), prior).sum(axis=-1)
+    kl_rep = _compute_kl(posterior, sg(prior)).sum(axis=-1)
+    if free_nats > 0.0:
+        kl_dyn = jnp.maximum(kl_dyn, free_nats)
+        kl_rep = jnp.maximum(kl_rep, free_nats)
+    kl = alpha * kl_dyn + (1 - alpha) * kl_rep
+    # Average over batch/time dims
     return kl.mean()
 
 
@@ -81,7 +86,10 @@ def dreamer_wm_loss_fn(
     continue_loss = optax.sigmoid_binary_cross_entropy(preds.cont, x.cont).mean()
     reward_loss = twohot_loss(preds, x, cfg.reward_encoding_max_exp)
     kl_loss = compute_balanced_kl(
-        preds.latent_posterior, preds.latent_prior, cfg.kl_alpha
+        preds.latent_posterior,
+        preds.latent_prior,
+        cfg.kl_alpha,
+        free_nats=cfg.kl_free_nats,
     )
 
     chex.assert_rank([reconstruction_loss, reward_loss, continue_loss, kl_loss], 0)

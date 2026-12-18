@@ -74,17 +74,34 @@ class RSSM(nnx.Module):
             repr_in_features, cfg.latent_dim, rngs=self.rngs, dtype=cfg.dtype
         )
 
-    def sample(self, logits: Shaped[Array, "B N*K"]) -> Shaped[Array, "B N*K"]:
-        "Given the flattened logits of a latent posterior, return"
-        # need to reshape each logit to 32x32 per example. Then we can sample
-        # from the defined categorical distribtuions, and unflatten back to the full
-        # latent dimension
+    def _apply_unimix(
+        self, logits: Shaped[Array, "B N*K"]
+    ) -> Shaped[Array, "B N*K"]:
+        """Mix categorical logits with a uniform distribution (DreamerV3 unimix)."""
+        if self.cfg.latent_unimix <= 0.0:
+            return logits
+        N = self.cfg.num_latent_dists
+        K = self.cfg.num_latent_classes
+        reshaped = rearrange(logits, "B (N K) -> B N K", N=N)
+        probs = nnx.softmax(reshaped.astype(jnp.float32), axis=-1)
+        u = self.cfg.latent_unimix
+        probs = (1.0 - u) * probs + u / K
+        mixed = jnp.log(probs).astype(logits.dtype)
+        return rearrange(mixed, "B N K -> B (N K)")
 
+    def sample(
+        self, logits: Shaped[Array, "B N*K"], *, deterministic: bool = False
+    ) -> Shaped[Array, "B N*K"]:
+        "Given the flattened logits of a latent distribution, sample (or take argmax mode) as one-hot."
         # For numerical stability, keeping this in f32
         logits = rearrange(logits, "B (N K) -> B N K", N=self.cfg.num_latent_dists)
-        probs = nnx.softmax(logits.astype(jnp.float32), axis=-1)
         B, N, K = logits.shape
+        if deterministic:
+            draw = jnp.argmax(logits.astype(jnp.float32), axis=-1)
+            draw = nnx.one_hot(draw, K, dtype=self.cfg.dtype)
+            return rearrange(draw, "B N K -> B (N K)")
 
+        probs = nnx.softmax(logits.astype(jnp.float32), axis=-1)
         draw = self.rngs.categorical(logits.astype(jnp.float32), axis=-1, shape=(B, N))
         draw = nnx.one_hot(draw, K, dtype=self.cfg.dtype)
         # straight-through estimator to get gradients through the sampling step
@@ -104,13 +121,12 @@ class RSSM(nnx.Module):
 
         return (hidden, latent)
 
-    # This scan order expects batch-major inputs. Carry BatchNorm stats through scan
-    # so running averages update during training unrolls while Params stay invariant.
-    @nnx.scan(in_axes=(_BATCH_STAT_CARRY, nnx.Carry, 1), out_axes=(nnx.Carry, 1))
-    def unroll(
+    def _unroll_step(
         self,
         state: RSSMCarry,
         inputs: tuple[Float[Array, "B E"], Float[Array, "B A"], Bool[Array, " B"]],
+        *,
+        deterministic: bool,
     ) -> tuple[
         RSSMCarry,
         tuple[
@@ -141,17 +157,54 @@ class RSSM(nnx.Module):
         if self.hidden_norm is not None:
             hidden = self.hidden_norm(hidden)
 
-        prior = self.trans_model(hidden)
+        prior = self._apply_unimix(self.trans_model(hidden))
         repr_in, _ = pack([hidden, embedding], "B *")
         if self.repr_in_norm is not None:
             repr_in = self.repr_in_norm(repr_in)
-        posterior = self.repr_model(repr_in)
+        posterior = self._apply_unimix(self.repr_model(repr_in))
 
-        latent = self.sample(posterior)
+        latent = self.sample(posterior, deterministic=deterministic)
 
         state = (hidden, latent)  # carry reused for next timestep
         outputs = (hidden, latent, prior, posterior)  # These are what nnx will stack
         return state, outputs
+
+    # This scan order expects batch-major inputs. Carry BatchNorm stats through scan
+    # so running averages update during training unrolls while Params stay invariant.
+    @nnx.scan(in_axes=(_BATCH_STAT_CARRY, nnx.Carry, 1), out_axes=(nnx.Carry, 1))
+    def _unroll_stochastic(
+        self,
+        state: RSSMCarry,
+        inputs: tuple[Float[Array, "B E"], Float[Array, "B A"], Bool[Array, " B"]],
+    ):
+        return self._unroll_step(state, inputs, deterministic=False)
+
+    @nnx.scan(in_axes=(_BATCH_STAT_CARRY, nnx.Carry, 1), out_axes=(nnx.Carry, 1))
+    def _unroll_deterministic(
+        self,
+        state: RSSMCarry,
+        inputs: tuple[Float[Array, "B E"], Float[Array, "B A"], Bool[Array, " B"]],
+    ):
+        return self._unroll_step(state, inputs, deterministic=True)
+
+    def unroll(
+        self,
+        state: RSSMCarry,
+        inputs: tuple[Float[Array, "B E"], Float[Array, "B A"], Bool[Array, " B"]],
+        *,
+        deterministic: bool = False,
+    ) -> tuple[
+        RSSMCarry,
+        tuple[
+            Float[Array, "B H"],
+            Float[Array, "B Z"],
+            Float[Array, "B NK"],
+            Float[Array, "B NK"],
+        ],
+    ]:
+        if deterministic:
+            return self._unroll_deterministic(state, inputs)
+        return self._unroll_stochastic(state, inputs)
 
     def __call__(
         self,
@@ -197,10 +250,10 @@ class RSSM(nnx.Module):
         repr_in, _ = pack([hidden, embedding], "B *")
         if self.repr_in_norm is not None:
             repr_in = self.repr_in_norm(repr_in)
-        posterior_logits = self.repr_model(repr_in)
+        posterior_logits = self._apply_unimix(self.repr_model(repr_in))
         latent = self.sample(posterior_logits)
 
-        prior = self.trans_model(hidden)
+        prior = self._apply_unimix(self.trans_model(hidden))
 
         # Reshape
         N = self.cfg.num_latent_dists
@@ -220,7 +273,7 @@ class RSSM(nnx.Module):
             h = self.hidden_norm(h)
 
         # Update and sample a new latent
-        prior = self.trans_model(h)
+        prior = self._apply_unimix(self.trans_model(h))
         z = self.sample(prior)
 
         # Reshape

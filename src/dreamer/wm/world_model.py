@@ -15,6 +15,40 @@ from .losses import compute_balanced_kl, nll, twohot_loss
 from .rssm import RSSM, Decoder, Encoder, StateDecoder, StateEncoder
 
 
+def _make_wm_head(
+    cfg: DreamerConfig,
+    in_dim: int,
+    out_dim: int,
+    rngs: nnx.Rngs,
+    *,
+    zero_init: bool = False,
+) -> nnx.Module:
+    """Build a world-model prediction head: single Linear (legacy) or N-hidden-layer MLP."""
+    if cfg.wm_head_layers <= 0:
+        return nnx.Linear(in_dim, out_dim, rngs=rngs, dtype=cfg.dtype)
+
+    layers = []
+    cur_dim = in_dim
+    hidden = cfg.wm_head_hidden_dim
+    for _ in range(cfg.wm_head_layers):
+        layers.append(nnx.Linear(cur_dim, hidden, rngs=rngs, dtype=cfg.dtype))
+        norm = make_norm(
+            cfg.norm, hidden, num_groups=cfg.norm_groups, dtype=cfg.dtype, rngs=rngs
+        )
+        if norm is not None:
+            layers.append(norm)
+        layers.append(cfg.activation_fn)
+        cur_dim = hidden
+
+    head_kwargs = (
+        {"kernel_init": nnx.initializers.zeros_init()} if zero_init else {}
+    )
+    layers.append(
+        nnx.Linear(cur_dim, out_dim, rngs=rngs, dtype=jnp.float32, **head_kwargs)
+    )
+    return nnx.Sequential(*layers)
+
+
 class DreamerWM(nnx.Module):
     def __init__(self, cfg: DreamerConfig, *, rngs: nnx.Rngs) -> None:
         self.cfg = cfg
@@ -35,9 +69,9 @@ class DreamerWM(nnx.Module):
             dtype=cfg.dtype,
             rngs=rngs,
         )
-        self.continue_pred = nnx.Linear(state_dims, 1, rngs=rngs, dtype=cfg.dtype)
-        self.reward_pred = nnx.Linear(
-            state_dims, cfg.reward_encoding_bins, rngs=rngs, dtype=cfg.dtype
+        self.continue_pred = _make_wm_head(cfg, state_dims, 1, rngs=rngs)
+        self.reward_pred = _make_wm_head(
+            cfg, state_dims, cfg.reward_encoding_bins, rngs=rngs, zero_init=True
         )
 
         self.reward_bins = symexp(
@@ -64,6 +98,15 @@ class DreamerWM(nnx.Module):
     ) -> Float[Array, "..."]:
         """Takes reward logits and converts them into"""
         return twohot_decode(jax.nn.softmax(logits), self.reward_bins)
+
+    def decode_state(
+        self, joint_latent: Shaped[Array, "... Latent+Hidden"]
+    ) -> Float[Array, "... D"]:
+        """Decode a state vector from joint latent in raw (un-symlogged) space."""
+        pred = self.decoder(joint_latent).astype(jnp.float32)
+        if self.cfg.symlog_states:
+            return symexp(jnp.clip(pred, -20.0, 20.0))
+        return pred
 
     def __call__(
         self, input: DreamerBatch, initial_state: tuple[Array, Array]
@@ -124,7 +167,10 @@ class DreamerWM(nnx.Module):
         continue_loss = optax.sigmoid_binary_cross_entropy(preds.cont, x.cont).mean()
         reward_loss = twohot_loss(preds, x, cfg.reward_encoding_max_exp)
         kl_loss = compute_balanced_kl(
-            preds.latent_posterior, preds.latent_prior, cfg.kl_alpha
+            preds.latent_posterior,
+            preds.latent_prior,
+            cfg.kl_alpha,
+            free_nats=cfg.kl_free_nats,
         )
 
         chex.assert_rank([reconstruction_loss, reward_loss, continue_loss, kl_loss], 0)

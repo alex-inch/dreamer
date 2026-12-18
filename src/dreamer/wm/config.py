@@ -23,6 +23,11 @@ class DreamerConfig:
     norm_groups: int = 8
     kl_alpha: float = 0.8
     kl_beta: float = 0.1
+    kl_free_nats: float = 0.0
+    latent_unimix: float = 0.0
+    eval_deterministic_latent: bool = False
+    wm_head_layers: int = 0
+    wm_head_hidden_dim: int = 256
     td_lambda: float = 0.95
     agent_hidden_dim: int = 100
     discount: float = 0.997
@@ -32,8 +37,12 @@ class DreamerConfig:
     critic_slow_reg_weight: float = 0.0
     value_encoding_bins: int = 255
     value_encoding_max_exp: int = 20
+    actor_critic_obs_skip: bool = False
     actor_grad: Literal["dynamics", "reinforce"] = "dynamics"
     actor_entropy_weight: float = 1e-4
+    actor_entropy_min_weight: float = 0.0
+    actor_min_std: float = 0.1
+    actor_max_std: float = 2.1
     actor_max_grad_norm: float = 1.0
     return_scale_decay: float = 0.99
     dtype: Literal["bfloat16", "float32", "float16"] = "float32"
