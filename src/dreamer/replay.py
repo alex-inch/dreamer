@@ -214,6 +214,12 @@ class ReplayBuffer:
         self.data["hidden"][target_idx] = np.asarray(hidden)[:, :-1]
         self.data["latent"][target_idx] = np.asarray(latent)[:, :-1]
 
+    def clear_rssm_states(self) -> None:
+        """Zero cached RSSM hidden and latent states (e.g. after a world-model reset)."""
+        if self.data:
+            self.data["hidden"].fill(0)
+            self.data["latent"].fill(0)
+
 
 @chex.dataclass
 class DeviceReplayState:
@@ -388,6 +394,16 @@ _sample_from_state_jit = jax.jit(
 _refresh_state_jit = jax.jit(refresh_state, donate_argnums=(0,))
 
 
+@jax.jit(donate_argnums=(0,))
+def _clear_rssm_states_jit(state: DeviceReplayState) -> DeviceReplayState:
+    data = {
+        **state.data,
+        "hidden": jnp.zeros_like(state.data["hidden"]),
+        "latent": jnp.zeros_like(state.data["latent"]),
+    }
+    return DeviceReplayState(data=data, cursors=state.cursors, sizes=state.sizes)
+
+
 class DeviceReplayBuffer:
     """On-device JAX ring buffer mirroring :class:`ReplayBuffer` for GPU-resident loops.
 
@@ -533,3 +549,8 @@ class DeviceReplayBuffer:
             jnp.asarray(hidden),
             jnp.asarray(latent),
         )
+
+    def clear_rssm_states(self) -> None:
+        """Zero cached RSSM hidden and latent states (e.g. after a world-model reset)."""
+        if self.state is not None:
+            self.state = _clear_rssm_states_jit(self.state)
