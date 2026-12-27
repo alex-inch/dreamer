@@ -33,7 +33,6 @@ type Observation = (
     | UInt8[Array | np.ndarray, "... H W C"]
 )
 type ReplayDevice = Literal["cpu", "device"]
-type ResetMode = Literal["all", "actor_critic", "wm_soft"]
 
 
 class _PolicyContext(TypedDict, closed=True):
@@ -91,14 +90,6 @@ class _Learner(nnx.Module):
         entropy_decay_steps: int = 0,
         entropy_decay_start_step: int = 0,
     ) -> None:
-        self.cfg = cfg
-        self.wm_lr = wm_lr
-        self.actor_lr = actor_lr
-        self.critic_lr = critic_lr
-        self.lr_decay_steps = lr_decay_steps
-        self.lr_decay_start_step = lr_decay_start_step
-        self.lr_min_frac = lr_min_frac
-
         self.world_model = DreamerWM(cfg, rngs=nnx.Rngs(seed + 1))
         self.actor = Actor(cfg, rngs=nnx.Rngs(seed + 2))
         self.critic = Critic(cfg, rngs=nnx.Rngs(seed + 3))
@@ -107,13 +98,38 @@ class _Learner(nnx.Module):
         self.entropy_decay_steps = entropy_decay_steps
         self.entropy_decay_start_step = entropy_decay_start_step
 
-        self.wm_optimizer = self._make_optimizer(self.world_model, wm_lr)
+        def make_optimizer(
+            model: nnx.Module, lr: float, *clipping: optax.GradientTransformation
+        ) -> nnx.Optimizer[nnx.Module]:
+            if lr_decay_steps > 0:
+                decay_len = max(1, lr_decay_steps - lr_decay_start_step)
+                cosine = optax.cosine_decay_schedule(
+                    init_value=lr, decay_steps=decay_len, alpha=lr_min_frac
+                )
+                lr_schedule: float | optax.Schedule = (
+                    optax.join_schedules(
+                        [optax.constant_schedule(lr), cosine],
+                        boundaries=[lr_decay_start_step],
+                    )
+                    if lr_decay_start_step > 0
+                    else cosine
+                )
+            else:
+                lr_schedule = lr
+            tx = optax.chain(
+                *clipping,
+                optax.adaptive_grad_clip(0.3),
+                optax.adamw(lr_schedule, eps=1e-5),
+            )
+            return nnx.Optimizer(model, tx, wrt=nnx.Param)
+
+        self.wm_optimizer = make_optimizer(self.world_model, wm_lr)
         # Backpropagating through imagined dynamics occasionally gives gradients orders of
         # magnitude above normal, which adaptive clipping alone lets through.
-        self.actor_optimizer = self._make_optimizer(
+        self.actor_optimizer = make_optimizer(
             self.actor, actor_lr, optax.clip_by_global_norm(cfg.actor_max_grad_norm)
         )
-        self.critic_optimizer = self._make_optimizer(self.critic, critic_lr)
+        self.critic_optimizer = make_optimizer(self.critic, critic_lr)
 
         # Keep modules in eval() mode at rest so predict() and frozen calls in training
         # use running statistics (BatchNorm), and scan carries keep a fixed GraphDef.
@@ -121,106 +137,6 @@ class _Learner(nnx.Module):
         self.actor.eval()
         self.critic.eval()
         self.target_critic.eval()
-
-    def _make_optimizer(
-        self,
-        model: nnx.Module,
-        lr: float,
-        *clipping: optax.GradientTransformation,
-    ) -> nnx.Optimizer[nnx.Module]:
-        if self.lr_decay_steps > 0:
-            decay_len = max(1, self.lr_decay_steps - self.lr_decay_start_step)
-            cosine = optax.cosine_decay_schedule(
-                init_value=lr, decay_steps=decay_len, alpha=self.lr_min_frac
-            )
-            lr_schedule: float | optax.Schedule = (
-                optax.join_schedules(
-                    [optax.constant_schedule(lr), cosine],
-                    boundaries=[self.lr_decay_start_step],
-                )
-                if self.lr_decay_start_step > 0
-                else cosine
-            )
-        else:
-            lr_schedule = lr
-        tx = optax.chain(
-            *clipping,
-            optax.adaptive_grad_clip(0.3),
-            optax.adamw(lr_schedule, eps=1e-5),
-        )
-        return nnx.Optimizer(model, tx, wrt=nnx.Param)
-
-    def _reset_actor_critic(self, actor_seed: int, critic_seed: int) -> None:
-        fresh_actor = Actor(self.cfg, rngs=nnx.Rngs(actor_seed))
-        fresh_actor.eval()
-        nnx.update(self.actor, nnx.state(fresh_actor))
-        nnx.update(
-            self.actor_optimizer,
-            nnx.state(
-                self._make_optimizer(
-                    self.actor,
-                    self.actor_lr,
-                    optax.clip_by_global_norm(self.cfg.actor_max_grad_norm),
-                )
-            ),
-        )
-
-        fresh_critic = Critic(self.cfg, rngs=nnx.Rngs(critic_seed))
-        fresh_critic.eval()
-        nnx.update(self.critic, nnx.state(fresh_critic))
-        nnx.update(self.target_critic, nnx.state(self.critic))
-        nnx.update(
-            self.critic_optimizer,
-            nnx.state(self._make_optimizer(self.critic, self.critic_lr)),
-        )
-
-    def reset_parameters(
-        self,
-        mode: ResetMode,
-        key: Array,
-        *,
-        shrink_factor: float = 0.2,
-    ) -> None:
-        """Reset network and optimizer states in-place to preserve JIT GraphDefs."""
-        wm_key, actor_key, critic_key = jax.random.split(key, 3)
-        wm_seed = int(jax.random.bits(wm_key, dtype=jnp.uint32))
-        actor_seed = int(jax.random.bits(actor_key, dtype=jnp.uint32))
-        critic_seed = int(jax.random.bits(critic_key, dtype=jnp.uint32))
-
-        if mode == "all":
-            fresh_wm = DreamerWM(self.cfg, rngs=nnx.Rngs(wm_seed))
-            fresh_wm.eval()
-            nnx.update(self.world_model, nnx.state(fresh_wm))
-            nnx.update(
-                self.wm_optimizer,
-                nnx.state(self._make_optimizer(self.world_model, self.wm_lr)),
-            )
-            self._reset_actor_critic(actor_seed, critic_seed)
-        elif mode == "actor_critic":
-            self._reset_actor_critic(actor_seed, critic_seed)
-        elif mode == "wm_soft":
-            if not (0.0 < shrink_factor <= 1.0):
-                raise ValueError(
-                    f"shrink_factor must be in (0, 1], got {shrink_factor}"
-                )
-            fresh_wm = DreamerWM(self.cfg, rngs=nnx.Rngs(wm_seed))
-            fresh_wm.eval()
-            old_params = nnx.state(self.world_model, nnx.Param)
-            new_params = nnx.state(fresh_wm, nnx.Param)
-            blended = jax.tree.map(
-                lambda old, new: (
-                    (1.0 - shrink_factor) * old + shrink_factor * new
-                ).astype(old.dtype),
-                old_params,
-                new_params,
-            )
-            nnx.update(self.world_model, blended)
-            nnx.update(
-                self.wm_optimizer,
-                nnx.state(self._make_optimizer(self.world_model, self.wm_lr)),
-            )
-        else:
-            raise ValueError(f"Unknown reset mode: {mode!r}")
 
 
 def _prepare_observation(obs: Array) -> Float[Array, "..."]:
@@ -843,34 +759,6 @@ class Dreamer:
             )
             self._next_is_first = self._next_is_first | mask_arr
         self._pending = None
-
-    def reset_parameters(
-        self,
-        mode: ResetMode,
-        *,
-        shrink_factor: float = 0.2,
-    ) -> None:
-        """Re-initialize agent parameters to mitigate primacy bias while keeping replay data.
-
-        Modes:
-        - ``"all"``: Hard-reset the world model, actor, critic, target critic, and their
-          optimizers, reset return-scale stats, clear cached RSSM states in replay, and
-          reset online rollout memory.
-        - ``"actor_critic"``: Hard-reset only the actor, critic, target critic, their
-          optimizers, and return-scale stats while keeping the world model fixed.
-        - ``"wm_soft"``: Apply shrink-and-perturb
-          (``(1 - shrink_factor) * old + shrink_factor * init``) to world-model parameters
-          and reset the world-model optimizer, preserving the latent coordinate system.
-        """
-        self._learner.reset_parameters(
-            mode, self._next_key(), shrink_factor=shrink_factor
-        )
-        if mode == "all":
-            self._return_scale_state = ReturnScaleState.init()
-            self.replay.clear_rssm_states()
-            self.reset()
-        elif mode == "actor_critic":
-            self._return_scale_state = ReturnScaleState.init()
 
     @overload
     def train(
